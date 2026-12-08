@@ -55,6 +55,15 @@ function formatCompactTokens(n) {
   return String(Math.round(n));
 }
 
+const MAX_TOOLTIP_CHARS = 256;
+
+function shortGroupName(name = '') {
+  if (/gemini/i.test(name)) return 'Gemini';
+  if (/claude|gpt/i.test(name)) return 'Claude/GPT';
+  if (/argon/i.test(name)) return 'Argon';
+  return String(name || 'Quota').slice(0, 16);
+}
+
 export function formatStatusBar(quota, telemetry, settings = {}, locale = '') {
   const parts = [];
   const p5h = quota?.lowest5h != null ? `${Math.round(quota.lowest5h)}%` : null;
@@ -82,40 +91,54 @@ export function formatStatusBar(quota, telemetry, settings = {}, locale = '') {
     }
   }
 
-  const tooltipLines = ['Antigravity Monitor'];
+  const tooltipLines = [];
   if (quota?.groups?.length) {
     for (const g of quota.groups) {
+      const bParts = [];
       for (const b of g.buckets || []) {
-        const pct = b.remainingPercent != null ? `${b.remainingPercent.toFixed(1)}%` : '--';
+        const pct = b.remainingPercent != null ? `${b.remainingPercent.toFixed(0)}%` : '--';
         const cd = formatCountdownShort(b.resetTimeMs);
         const win = b.window === 'weekly' ? '7d' : '5h';
-        tooltipLines.push(`${g.name} (${win}): ${pct}${cd ? ` · reset ${cd}` : ''}`);
+        bParts.push(`${win} ${pct}${cd ? ` (${cd})` : ''}`);
+      }
+      if (bParts.length) {
+        tooltipLines.push(`${shortGroupName(g.name)}: ${bParts.join(' · ')}`);
       }
     }
   } else if (quota?.error) {
-    tooltipLines.push(`Quota: ${quota.error}`);
+    tooltipLines.push(`Quota: ${String(quota.error).slice(0, 80)}`);
   }
 
   const s = telemetry?.summary;
   if (s && s.requests > 0) {
     const speedParts = [];
-    if (s.latestTps != null) speedParts.push(`latest ${s.latestTps} t/s`);
-    if (s.avgTps != null) speedParts.push(`avg ${s.avgTps} t/s`);
-    if (s.p50TtftMs != null) speedParts.push(`TTFT ${(s.p50TtftMs / 1000).toFixed(2)}s`);
+    if (s.latestTps != null) speedParts.push(`${s.latestTps} t/s`);
+    if (s.avgTps != null) speedParts.push(`avg ${s.avgTps}`);
+    if (s.p50TtftMs != null) speedParts.push(`TTFT ${(s.p50TtftMs / 1000).toFixed(1)}s`);
     if (speedParts.length) tooltipLines.push(`Speed: ${speedParts.join(' · ')}`);
+
+    const tailParts = [];
     if (s.cacheHitPercent != null) {
-      tooltipLines.push(`Cache: ${s.cacheHitPercent}% hit (${formatCompactTokens(s.cacheReadTokens)} read / ${formatCompactTokens(s.inputTokens)} fresh)`);
+      tailParts.push(`Cache ${s.cacheHitPercent}% (${formatCompactTokens(s.cacheReadTokens)}/${formatCompactTokens(s.inputTokens)})`);
     }
-  }
-  if (telemetry?.activeContext) {
+    if (telemetry?.activeContext) {
+      tailParts.push(`Ctx ${telemetry.activeContext.percent}%`);
+    }
+    if (tailParts.length) tooltipLines.push(tailParts.join(' · '));
+  } else if (telemetry?.activeContext) {
     const ctx = telemetry.activeContext;
-    tooltipLines.push(`Context: ${formatCompactTokens(ctx.usedTokens)} / ${formatCompactTokens(ctx.maxTokens)} (${ctx.percent}%)`);
+    tooltipLines.push(`Context: ${formatCompactTokens(ctx.usedTokens)}/${formatCompactTokens(ctx.maxTokens)} (${ctx.percent}%)`);
+  }
+
+  let tooltip = tooltipLines.length ? tooltipLines.join('\n') : 'Antigravity Monitor';
+  if (tooltip.length > MAX_TOOLTIP_CHARS) {
+    tooltip = `${tooltip.slice(0, MAX_TOOLTIP_CHARS - 1)}…`;
   }
 
   return {
     text: parts.join(' | '),
     tone: quota?.tone || 'neutral',
-    tooltip: tooltipLines.join('\n')
+    tooltip
   };
 }
 

@@ -548,6 +548,27 @@ test('activate/deactivate honors settings.dataSource on initial state.get, prese
   assert.equal(disposedCount, 6);
 });
 
+test('formatStatusBar keeps tooltip within Orca 256-character limit even with many quota groups', () => {
+  const longGroups = Array.from({ length: 8 }, (_, idx) => ({
+    key: `g${idx}`,
+    name: `Very Long Model Pool Group Name #${idx}`,
+    buckets: [
+      { id: `b${idx}-5h`, window: '5h', remainingPercent: 95.5, resetTimeMs: Date.now() + 3600_000 },
+      { id: `b${idx}-wk`, window: 'weekly', remainingPercent: 88.2, resetTimeMs: Date.now() + 5 * 86400_000 }
+    ]
+  }));
+  const bar = formatStatusBar(
+    { groups: longGroups, lowest5h: 95.5, lowestWeekly: 88.2, tone: 'success' },
+    {
+      summary: { requests: 42, latestTps: 160, avgTps: 140, p50TtftMs: 5200, cacheHitPercent: 94.1, cacheReadTokens: 2_500_000, inputTokens: 150_000 },
+      activeContext: { usedTokens: 160_000, maxTokens: 512_000, percent: 31.2 }
+    },
+    { language: 'zh', statusBarFormat: 'detailed' },
+    'zh-CN'
+  );
+  assert.ok(bar.tooltip.length <= 256, `tooltip length ${bar.tooltip.length} exceeded 256`);
+});
+
 test('live smoke test: aggregateTelemetry and fetchQuota run cleanly on this machine', { skip: process.env.RUN_LIVE_TESTS !== '1' }, async () => {
   const tel = aggregateTelemetry({ range: 'today', sourceFilter: 'all' });
   assert.equal(tel.sqliteAvailable, true);
