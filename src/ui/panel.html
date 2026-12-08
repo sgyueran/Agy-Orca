@@ -1,0 +1,897 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Antigravity Monitor</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: var(--orca-background, #0f1117);
+      --card: var(--orca-card, #161922);
+      --fg: var(--orca-foreground, #e6e8ef);
+      --muted: var(--orca-muted, #1e222e);
+      --muted-fg: var(--orca-muted-foreground, #8b92a6);
+      --border: var(--orca-border, rgba(255, 255, 255, 0.09));
+      --primary: var(--orca-primary, #4f8cff);
+      --radius: var(--orca-radius, 8px);
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --danger: #ef4444;
+      --info: #38bdf8;
+      --purple: #a78bfa;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+    }
+
+    html.light {
+      --bg: var(--orca-background, #f8fafc);
+      --card: var(--orca-card, #ffffff);
+      --fg: var(--orca-foreground, #0f172a);
+      --muted: var(--orca-muted, #f1f5f9);
+      --muted-fg: var(--orca-muted-foreground, #64748b);
+      --border: var(--orca-border, rgba(15, 23, 42, 0.1));
+      --ok: #16a34a;
+      --warn: #d97706;
+      --danger: #dc2626;
+      --info: #0284c7;
+      --purple: #7c3aed;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: var(--bg);
+      color: var(--fg);
+      font-family: var(--sans);
+      font-size: 12px;
+      line-height: 1.45;
+      padding: 12px;
+      overflow-x: hidden;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+    .title-wrap {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      min-width: 0;
+    }
+    .live-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--ok);
+      box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok) 22%, transparent);
+      flex-shrink: 0;
+    }
+    .live-dot.warn { background: var(--warn); box-shadow: 0 0 0 3px color-mix(in srgb, var(--warn) 22%, transparent); }
+    .live-dot.danger { background: var(--danger); box-shadow: 0 0 0 3px color-mix(in srgb, var(--danger) 22%, transparent); }
+    .live-dot.idle { background: var(--muted-fg); box-shadow: none; }
+    .title {
+      font-size: 13.5px;
+      font-weight: 650;
+      letter-spacing: -0.01em;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .header-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+    .updated-at {
+      font-size: 10.5px;
+      color: var(--muted-fg);
+      font-family: var(--mono);
+    }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 4px;
+      background: var(--muted);
+      color: var(--fg);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 4px 8px;
+      font-size: 11px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: background 0.15s, border-color 0.15s;
+    }
+    .btn:hover { border-color: var(--primary); }
+    .btn:disabled { opacity: 0.55; cursor: wait; }
+    .spin { animation: spin 0.9s linear infinite; display: inline-block; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      margin-bottom: 12px;
+    }
+    .seg {
+      display: inline-flex;
+      background: var(--muted);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 2px;
+      gap: 2px;
+    }
+    .seg button {
+      background: transparent;
+      border: none;
+      color: var(--muted-fg);
+      font-size: 11px;
+      font-weight: 500;
+      padding: 3px 7px;
+      border-radius: 4px;
+      cursor: pointer;
+      transition: all 0.12s;
+    }
+    .seg button.active {
+      background: var(--card);
+      color: var(--fg);
+      box-shadow: 0 1px 2px rgba(0,0,0,0.16);
+    }
+    .seg button:hover:not(.active) { color: var(--fg); }
+
+    .section {
+      margin-bottom: 12px;
+    }
+    .section-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 6px;
+    }
+    .section-title {
+      font-size: 11px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--muted-fg);
+    }
+    .badge {
+      font-size: 10px;
+      font-family: var(--mono);
+      padding: 1px 6px;
+      border-radius: 99px;
+      background: var(--muted);
+      color: var(--muted-fg);
+      border: 1px solid var(--border);
+    }
+    .badge.ok { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 35%, transparent); }
+    .badge.warn { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 35%, transparent); }
+    .badge.danger { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 35%, transparent); }
+    .badge.info { color: var(--info); border-color: color-mix(in srgb, var(--info) 35%, transparent); }
+
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 10px 11px;
+    }
+
+    /* Quota cards */
+    .quota-grid {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 8px;
+    }
+    .quota-group-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 7px;
+      gap: 8px;
+    }
+    .quota-group-name {
+      font-weight: 600;
+      font-size: 12px;
+    }
+    .quota-bucket {
+      margin-bottom: 7px;
+    }
+    .quota-bucket:last-child { margin-bottom: 0; }
+    .quota-row {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 6px;
+      margin-bottom: 3px;
+    }
+    .quota-label {
+      font-size: 11px;
+      color: var(--muted-fg);
+    }
+    .quota-val {
+      font-family: var(--mono);
+      font-weight: 650;
+      font-size: 11.5px;
+    }
+    .quota-cd {
+      font-size: 10.5px;
+      color: var(--muted-fg);
+      font-family: var(--mono);
+      margin-left: 6px;
+      font-weight: 400;
+    }
+    .bar-track {
+      height: 6px;
+      background: var(--muted);
+      border-radius: 99px;
+      overflow: hidden;
+    }
+    .bar-fill {
+      height: 100%;
+      border-radius: 99px;
+      background: var(--ok);
+      transition: width 0.3s ease;
+    }
+    .bar-fill.warn { background: var(--warn); }
+    .bar-fill.danger { background: var(--danger); }
+    .bar-fill.info { background: var(--info); }
+    .bar-fill.purple { background: var(--purple); }
+
+    /* KPI 2x2 grid */
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 8px;
+    }
+    .kpi-label {
+      font-size: 10.5px;
+      color: var(--muted-fg);
+      margin-bottom: 3px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .kpi-value {
+      font-size: 18px;
+      font-weight: 700;
+      font-family: var(--mono);
+      letter-spacing: -0.02em;
+      line-height: 1.2;
+      margin-bottom: 4px;
+    }
+    .kpi-unit {
+      font-size: 11px;
+      font-weight: 500;
+      color: var(--muted-fg);
+      margin-left: 2px;
+    }
+    .kpi-sub {
+      font-size: 10.5px;
+      color: var(--muted-fg);
+      font-family: var(--mono);
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .warmth-row {
+      margin-top: 6px;
+      padding-top: 5px;
+      border-top: 1px dashed var(--border);
+    }
+    .warmth-head {
+      display: flex;
+      justify-content: space-between;
+      font-size: 10px;
+      color: var(--muted-fg);
+      margin-bottom: 3px;
+      font-family: var(--mono);
+    }
+
+    /* Context window */
+    .ctx-cats {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+      margin-top: 7px;
+    }
+    .ctx-pill {
+      font-size: 10px;
+      font-family: var(--mono);
+      padding: 2px 6px;
+      border-radius: 4px;
+      background: var(--muted);
+      color: var(--muted-fg);
+    }
+
+    /* Tables & lists */
+    .table-wrap {
+      overflow-x: auto;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 11px;
+    }
+    th {
+      text-align: left;
+      font-size: 10px;
+      font-weight: 600;
+      color: var(--muted-fg);
+      padding: 4px 6px 6px;
+      border-bottom: 1px solid var(--border);
+      white-space: nowrap;
+    }
+    th.num, td.num { text-align: right; font-family: var(--mono); }
+    td {
+      padding: 6px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: middle;
+    }
+    tr:last-child td { border-bottom: none; }
+    .model-name {
+      font-weight: 500;
+      max-width: 150px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .req-list {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      max-height: 280px;
+      overflow-y: auto;
+    }
+    .req-item {
+      padding: 7px 9px;
+      border-radius: 6px;
+      background: var(--muted);
+      border: 1px solid var(--border);
+    }
+    .req-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      margin-bottom: 3px;
+    }
+    .req-model {
+      font-weight: 600;
+      font-size: 11px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .req-meta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      font-size: 10.5px;
+      font-family: var(--mono);
+      color: var(--muted-fg);
+    }
+    .req-err {
+      color: var(--danger);
+      font-size: 10.5px;
+      margin-top: 2px;
+      word-break: break-word;
+    }
+
+    .empty {
+      text-align: center;
+      color: var(--muted-fg);
+      padding: 16px 8px;
+      font-size: 11.5px;
+    }
+    .error-banner {
+      background: color-mix(in srgb, var(--danger) 12%, transparent);
+      border: 1px solid color-mix(in srgb, var(--danger) 35%, transparent);
+      color: var(--danger);
+      border-radius: 6px;
+      padding: 7px 9px;
+      font-size: 11px;
+      margin-bottom: 10px;
+    }
+  </style>
+</head>
+<body>
+  <div id="app">
+    <div class="empty">Loading Antigravity Monitor...</div>
+  </div>
+
+  <script>
+    (() => {
+      const orca = window.orca;
+      const appEl = document.getElementById('app');
+
+      const STRINGS = {
+        zh: {
+          title: '反重力监控',
+          refresh: '刷新',
+          quotaTitle: '额度消耗',
+          kpiTitle: '速率与缓存',
+          contextTitle: '当前上下文窗口',
+          modelsTitle: '模型分布',
+          recentTitle: '最近请求',
+          win5h: '5 小时窗口',
+          winWeekly: '周额度',
+          resetIn: '后重置',
+          unstarted: '未开始周期',
+          speedLabel: 'Token 速率',
+          avg: '均值',
+          peak: '峰值',
+          ttftLabel: '首字延迟 TTFT',
+          latest: '最新',
+          cacheLabel: '缓存命中率',
+          cacheRead: '缓存',
+          freshIn: '输入',
+          cacheWarm: '缓存保温',
+          cacheCold: '已冷却',
+          tokensLabel: 'Token 总览',
+          reqs: '请求',
+          out: '输出',
+          think: '思考',
+          colModel: '模型',
+          colReqs: '次',
+          colTokens: 'Tokens',
+          colCache: '缓存',
+          colTps: 't/s',
+          emptyQuota: '未获取到额度数据，请确认 `agy` CLI 已登录。',
+          emptyReqs: '该时间范围内暂无 Antigravity 请求记录。',
+          srcAll: '全部',
+          r5h: '5h',
+          rToday: '今日',
+          r7d: '7天',
+          r30d: '30天',
+          rAll: '全部',
+          justNow: '刚刚',
+          agoSec: '秒前',
+          agoMin: '分前',
+          agoHour: '小时前',
+          agoDay: '天前'
+        },
+        en: {
+          title: 'Antigravity Monitor',
+          refresh: 'Refresh',
+          quotaTitle: 'Quota Usage',
+          kpiTitle: 'Speed & Cache',
+          contextTitle: 'Active Context Window',
+          modelsTitle: 'Model Breakdown',
+          recentTitle: 'Recent Requests',
+          win5h: '5-Hour Limit',
+          winWeekly: 'Weekly Limit',
+          resetIn: 'reset',
+          unstarted: 'Not started',
+          speedLabel: 'Token Speed',
+          avg: 'Avg',
+          peak: 'Peak',
+          ttftLabel: 'TTFT Latency',
+          latest: 'Last',
+          cacheLabel: 'Cache Hit Rate',
+          cacheRead: 'Hit',
+          freshIn: 'Fresh',
+          cacheWarm: 'Cache Warm',
+          cacheCold: 'Cold',
+          tokensLabel: 'Total Tokens',
+          reqs: 'reqs',
+          out: 'Out',
+          think: 'Think',
+          colModel: 'Model',
+          colReqs: 'Reqs',
+          colTokens: 'Tokens',
+          colCache: 'Cache',
+          colTps: 't/s',
+          emptyQuota: 'No quota data yet. Make sure `agy` CLI is signed in.',
+          emptyReqs: 'No Antigravity requests in this time range.',
+          srcAll: 'All',
+          r5h: '5h',
+          rToday: 'Today',
+          r7d: '7d',
+          r30d: '30d',
+          rAll: 'All',
+          justNow: 'just now',
+          agoSec: 's ago',
+          agoMin: 'm ago',
+          agoHour: 'h ago',
+          agoDay: 'd ago'
+        }
+      };
+
+      let state = null;
+      let range = 'today';
+      let sourceFilter = 'all';
+      let refreshing = false;
+
+      function getLang() {
+        const pref = state?.settings?.language || 'auto';
+        if (pref === 'zh' || pref === 'en') return pref;
+        const loc = String(orca?.locale || navigator.language || 'zh').toLowerCase();
+        return loc.startsWith('zh') ? 'zh' : 'en';
+      }
+
+      function t(key) {
+        return (STRINGS[getLang()] || STRINGS.zh)[key] || key;
+      }
+
+      function esc(str) {
+        return String(str ?? '')
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;');
+      }
+
+      function fmtTokens(n) {
+        if (!Number.isFinite(n) || n <= 0) return '0';
+        if (n >= 1e9) return (n / 1e9).toFixed(2) + 'B';
+        if (n >= 1e6) return (n / 1e6).toFixed(2) + 'M';
+        if (n >= 1e3) return (n / 1e3).toFixed(1) + 'K';
+        return String(Math.round(n));
+      }
+
+      function fmtMs(ms) {
+        if (!Number.isFinite(ms) || ms < 0) return '--';
+        if (ms < 1000) return Math.round(ms) + 'ms';
+        return (ms / 1000).toFixed(2) + 's';
+      }
+
+      function fmtCountdown(resetTimeMs) {
+        if (!Number.isFinite(resetTimeMs)) return t('unstarted');
+        const diffSec = Math.max(0, Math.floor((resetTimeMs - Date.now()) / 1000));
+        if (diffSec <= 0) return '0m';
+        const d = Math.floor(diffSec / 86400);
+        const h = Math.floor((diffSec % 86400) / 3600);
+        const m = Math.floor((diffSec % 3600) / 60);
+        if (d > 0) return `${d}d ${h}h ${t('resetIn')}`;
+        if (h > 0) return `${h}h ${m}m ${t('resetIn')}`;
+        return `${m}m ${t('resetIn')}`;
+      }
+
+      function fmtRelTime(ts) {
+        if (!Number.isFinite(ts)) return '';
+        const sec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+        if (sec < 10) return t('justNow');
+        if (sec < 60) return `${sec}${t('agoSec')}`;
+        const min = Math.floor(sec / 60);
+        if (min < 60) return `${min}${t('agoMin')}`;
+        const hr = Math.floor(min / 60);
+        if (hr < 24) return `${hr}${t('agoHour')}`;
+        return `${Math.floor(hr / 24)}${t('agoDay')}`;
+      }
+
+      function barToneClass(pct) {
+        if (pct == null) return 'info';
+        if (pct <= 15) return 'danger';
+        if (pct <= 40) return 'warn';
+        return '';
+      }
+
+      function render() {
+        if (!state) return;
+        const quota = state.quota;
+        const tel = state.telemetry;
+        const s = tel?.summary || {};
+        const dotClass = quota?.tone === 'danger' ? 'danger' : quota?.tone === 'warning' ? 'warn' : quota?.tone === 'success' ? '' : 'idle';
+        const updatedTime = state.updatedAtMs ? new Date(state.updatedAtMs).toTimeString().slice(0, 8) : '--:--:--';
+
+        // 1. Quota section
+        let quotaHtml = '';
+        if (quota?.groups?.length) {
+          quotaHtml = `<div class="quota-grid">${quota.groups.map(g => `
+            <div class="card">
+              <div class="quota-group-head">
+                <span class="quota-group-name">${esc(g.name)}</span>
+                <span class="badge ${quota.source === 'agy-cli' ? 'ok' : 'info'}">${esc(quota.source === 'agy-cli' ? 'agy CLI' : 'cache')}</span>
+              </div>
+              ${(g.buckets || []).map(b => {
+                const pct = b.remainingPercent;
+                const fillCls = barToneClass(pct);
+                const label = b.window === 'weekly' ? t('winWeekly') : t('win5h');
+                return `
+                  <div class="quota-bucket">
+                    <div class="quota-row">
+                      <span class="quota-label">${esc(label)}</span>
+                      <span class="quota-val">${pct != null ? pct.toFixed(1) + '%' : '--'}<span class="quota-cd">${esc(fmtCountdown(b.resetTimeMs))}</span></span>
+                    </div>
+                    <div class="bar-track"><div class="bar-fill ${fillCls}" style="width:${pct != null ? Math.max(2, Math.min(100, pct)) : 0}%"></div></div>
+                  </div>
+                `;
+              }).join('')}
+            </div>
+          `).join('')}</div>`;
+        } else {
+          quotaHtml = `<div class="card"><div class="empty">${esc(quota?.error || t('emptyQuota'))}</div></div>`;
+        }
+
+        // 2. Cache warmth bar
+        let warmthHtml = '';
+        const w = tel?.cacheWarmth;
+        if (w && w.assumedWindowMs) {
+          const remMs = Math.max(0, w.assumedWindowMs - Math.max(0, Date.now() - w.lastRequestAtMs));
+          const pct = Math.max(0, Math.min(100, (remMs / w.assumedWindowMs) * 100));
+          const remMin = Math.floor(remMs / 60000);
+          const remSec = Math.floor((remMs % 60000) / 1000);
+          const statusText = remMs > 0 ? `${t('cacheWarm')} ${remMin}m ${String(remSec).padStart(2, '0')}s` : t('cacheCold');
+          warmthHtml = `
+            <div class="warmth-row">
+              <div class="warmth-head">
+                <span>${esc(statusText)}</span>
+                <span>${t('latest')} ${w.hitPercent}%</span>
+              </div>
+              <div class="bar-track"><div class="bar-fill ${remMs > 0 ? 'info' : ''}" style="width:${pct.toFixed(1)}%"></div></div>
+            </div>
+          `;
+        }
+
+        // 3. Context window
+        let ctxHtml = '';
+        const ctx = tel?.activeContext;
+        if (ctx && ctx.maxTokens > 0) {
+          const ctxCls = ctx.percent >= 85 ? 'danger' : ctx.percent >= 65 ? 'warn' : 'purple';
+          ctxHtml = `
+            <div class="section">
+              <div class="section-head">
+                <span class="section-title">${t('contextTitle')}</span>
+                <span class="badge">${esc(ctx.sourceLabel || '')} · ${esc(ctx.model || '')}</span>
+              </div>
+              <div class="card">
+                <div class="quota-row">
+                  <span class="quota-label">${esc(ctx.projectName || ctx.conversationId.slice(0, 8))}</span>
+                  <span class="quota-val">${fmtTokens(ctx.usedTokens)} / ${fmtTokens(ctx.maxTokens)} (${ctx.percent}%)</span>
+                </div>
+                <div class="bar-track"><div class="bar-fill ${ctxCls}" style="width:${Math.min(100, ctx.percent)}%"></div></div>
+                ${ctx.categories?.length ? `<div class="ctx-cats">${ctx.categories.filter(c => c.tokens > 0).slice(0, 6).map(c => `<span class="ctx-pill">${esc(c.label)}: ${fmtTokens(c.tokens)}</span>`).join('')}</div>` : ''}
+              </div>
+            </div>
+          `;
+        }
+
+        // 4. Model breakdown
+        let modelsHtml = '';
+        if (tel?.models?.length) {
+          modelsHtml = `
+            <div class="section">
+              <div class="section-head">
+                <span class="section-title">${t('modelsTitle')}</span>
+                <span class="badge">${tel.models.length}</span>
+              </div>
+              <div class="card table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>${t('colModel')}</th>
+                      <th class="num">${t('colReqs')}</th>
+                      <th class="num">${t('colTokens')}</th>
+                      <th class="num">${t('colCache')}</th>
+                      <th class="num">${t('colTps')}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    ${tel.models.slice(0, 8).map(m => `
+                      <tr>
+                        <td><div class="model-name" title="${esc(m.model)}">${esc(m.model)}</div></td>
+                        <td class="num">${m.requests}</td>
+                        <td class="num">${fmtTokens(m.tokens)}</td>
+                        <td class="num">${m.cacheHitPercent != null ? m.cacheHitPercent + '%' : '--'}</td>
+                        <td class="num">${m.avgTps != null ? m.avgTps : '--'}</td>
+                      </tr>
+                    `).join('')}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          `;
+        }
+
+        // 5. Recent requests
+        let recentHtml = '';
+        if (tel?.recentRequests?.length) {
+          recentHtml = `
+            <div class="req-list">
+              ${tel.recentRequests.slice(0, 20).map(r => `
+                <div class="req-item">
+                  <div class="req-top">
+                    <span class="req-model" title="${esc(r.model)}">${esc(r.model)}</span>
+                    <span class="badge">${esc(r.sourceLabel)} · ${esc(fmtRelTime(r.timestampMs))}</span>
+                  </div>
+                  <div class="req-meta">
+                    <span>${r.tps != null ? r.tps + ' t/s' : '-- t/s'}</span>
+                    <span>TTFT ${fmtMs(r.ttftMs)}</span>
+                    <span>${t('cacheRead')} ${r.cacheHitPercent != null ? r.cacheHitPercent + '%' : '--'}</span>
+                    <span>In ${fmtTokens(r.inputTokens)} / Hit ${fmtTokens(r.cacheReadTokens)} / Out ${fmtTokens(r.outputTokens)}</span>
+                  </div>
+                  ${r.error ? `<div class="req-err">${esc(r.error.slice(0, 140))}</div>` : ''}
+                </div>
+              `).join('')}
+            </div>
+          `;
+        } else {
+          recentHtml = `<div class="card"><div class="empty">${t('emptyReqs')}</div></div>`;
+        }
+
+        const ranges = [
+          ['5h', t('r5h')],
+          ['today', t('rToday')],
+          ['7d', t('r7d')],
+          ['30d', t('r30d')],
+          ['all', t('rAll')]
+        ];
+        const sources = [
+          ['all', t('srcAll')],
+          ['orca', 'Orca'],
+          ['desktop', 'Desktop'],
+          ['cli', 'CLI']
+        ];
+
+        const heroTps = s.latestTps ?? s.avgTps;
+        const heroTtft = s.p50TtftMs ?? s.latestTtftMs;
+
+        appEl.innerHTML = `
+          <div class="header">
+            <div class="title-wrap">
+              <span class="live-dot ${dotClass}"></span>
+              <span class="title">${t('title')}</span>
+            </div>
+            <div class="header-actions">
+              <span class="updated-at">${updatedTime}</span>
+              <button class="btn" id="btn-refresh" ${refreshing ? 'disabled' : ''}>
+                <span class="${refreshing ? 'spin' : ''}">↻</span> ${t('refresh')}
+              </button>
+            </div>
+          </div>
+
+          <div class="controls">
+            <div class="seg" id="seg-range">
+              ${ranges.map(([k, lbl]) => `<button data-range="${k}" class="${range === k ? 'active' : ''}">${lbl}</button>`).join('')}
+            </div>
+            <div class="seg" id="seg-source">
+              ${sources.map(([k, lbl]) => `<button data-source="${k}" class="${sourceFilter === k ? 'active' : ''}">${lbl}</button>`).join('')}
+            </div>
+          </div>
+
+          ${!tel?.sqliteAvailable ? `<div class="error-banner">node:sqlite is unavailable in this runtime; token & cache metrics cannot be parsed.</div>` : ''}
+
+          <div class="section">
+            <div class="section-head">
+              <span class="section-title">${t('quotaTitle')}</span>
+              ${quota?.fetchedAtMs ? `<span class="badge">${fmtRelTime(quota.fetchedAtMs)}</span>` : ''}
+            </div>
+            ${quotaHtml}
+          </div>
+
+          <div class="section">
+            <div class="section-head">
+              <span class="section-title">${t('kpiTitle')}</span>
+              <span class="badge">${s.requests || 0} ${t('reqs')} · ${tel?.scannedDbCount || 0} DB</span>
+            </div>
+            <div class="kpi-grid">
+              <div class="card">
+                <div class="kpi-label"><span>${t('speedLabel')}</span></div>
+                <div class="kpi-value">${heroTps != null ? heroTps : '--'}<span class="kpi-unit">t/s</span></div>
+                <div class="kpi-sub">
+                  <span>${t('avg')} ${s.avgTps != null ? s.avgTps : '--'}</span>
+                  <span>${t('peak')} ${s.peakTps != null ? s.peakTps : '--'}</span>
+                </div>
+              </div>
+              <div class="card">
+                <div class="kpi-label"><span>${t('ttftLabel')}</span></div>
+                <div class="kpi-value">${fmtMs(heroTtft)}</div>
+                <div class="kpi-sub">
+                  <span>${t('latest')} ${fmtMs(s.latestTtftMs)}</span>
+                  <span>P90 ${fmtMs(s.p90TtftMs)}</span>
+                </div>
+              </div>
+              <div class="card">
+                <div class="kpi-label"><span>${t('cacheLabel')}</span></div>
+                <div class="kpi-value">${s.cacheHitPercent != null ? s.cacheHitPercent + '%' : '--'}</div>
+                <div class="kpi-sub">
+                  <span>${t('cacheRead')} ${fmtTokens(s.cacheReadTokens)}</span>
+                  <span>${t('freshIn')} ${fmtTokens(s.inputTokens)}</span>
+                </div>
+                ${warmthHtml}
+              </div>
+              <div class="card">
+                <div class="kpi-label"><span>${t('tokensLabel')}</span></div>
+                <div class="kpi-value">${fmtTokens(s.totalTokens)}</div>
+                <div class="kpi-sub">
+                  <span>${t('out')} ${fmtTokens(s.outputTokens)}</span>
+                  <span>${t('think')} ${fmtTokens(s.thinkingTokens)}</span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          ${ctxHtml}
+          ${modelsHtml}
+
+          <div class="section">
+            <div class="section-head">
+              <span class="section-title">${t('recentTitle')}</span>
+              <span class="badge">${tel?.recentRequests?.length || 0}</span>
+            </div>
+            ${recentHtml}
+          </div>
+        `;
+
+        document.getElementById('btn-refresh')?.addEventListener('click', () => {
+          void manualRefresh();
+        });
+        document.querySelectorAll('#seg-range button').forEach(btn => {
+          btn.addEventListener('click', () => {
+            range = btn.getAttribute('data-range') || 'today';
+            void loadTelemetry();
+          });
+        });
+        document.querySelectorAll('#seg-source button').forEach(btn => {
+          btn.addEventListener('click', () => {
+            sourceFilter = btn.getAttribute('data-source') || 'all';
+            void loadTelemetry();
+          });
+        });
+      }
+
+      async function loadState() {
+        try {
+          const res = await orca.plugin.request('state.get', { range, sourceFilter });
+          if (res) {
+            state = res;
+            range = res.range || range;
+            sourceFilter = res.sourceFilter || sourceFilter;
+            render();
+          }
+        } catch (err) {
+          appEl.innerHTML = `<div class="error-banner">${esc(err?.message || String(err))}</div>`;
+        }
+      }
+
+      async function loadTelemetry() {
+        try {
+          const res = await orca.plugin.request('telemetry.refresh', { range, sourceFilter });
+          if (res) {
+            state = res;
+            render();
+          }
+        } catch {}
+      }
+
+      async function manualRefresh() {
+        if (refreshing) return;
+        refreshing = true;
+        render();
+        try {
+          const res = await orca.plugin.request('quota.refresh', { range, sourceFilter });
+          if (res) state = res;
+        } catch {}
+        refreshing = false;
+        render();
+      }
+
+      if (orca?.plugin) {
+        orca.plugin.on('state.updated', payload => {
+          if (payload && typeof payload === 'object') {
+            state = payload;
+            render();
+          }
+        });
+        orca.on?.('theme', () => render());
+        void loadState();
+        // Tick countdowns & cache warmth every 5s without extra IPC
+        setInterval(() => {
+          if (state && !refreshing) render();
+        }, 5000);
+      } else {
+        appEl.innerHTML = '<div class="empty">Waiting for Orca frame host...</div>';
+      }
+    })();
+  </script>
+</body>
+</html>
