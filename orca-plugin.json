@@ -1,0 +1,126 @@
+{
+  "$schema": "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-plugin.v2.schema.json",
+  "manifestVersion": 2,
+  "execution": "trusted-worker",
+  "id": "agy-monitor",
+  "name": "Antigravity Monitor",
+  "version": "0.1.0",
+  "description": "Monitor Antigravity quota consumption (5h & weekly), token throughput (tok/s), TTFT, prompt cache hit rate & warmth, and context window usage right inside Orca.",
+  "author": {
+    "name": "Agy-Orca"
+  },
+  "license": "MIT",
+  "engines": {
+    "orca": ">=1.4.259"
+  },
+  "pluginApi": 1,
+  "main": "dist/worker.mjs",
+  "contributes": {
+    "panels": [
+      {
+        "id": "dashboard",
+        "title": "Antigravity",
+        "icon": "gauge",
+        "entry": "dist/panel.html"
+      }
+    ],
+    "commands": [
+      {
+        "id": "agyMonitor.refresh",
+        "title": "Antigravity: Refresh quota & telemetry"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "quota",
+        "text": "AGY --",
+        "icon": "gauge",
+        "tooltip": "Antigravity Quota, Token Speed & Cache",
+        "command": "agyMonitor.refresh"
+      }
+    ],
+    "events": [
+      {
+        "on": "agent.status.changed"
+      }
+    ],
+    "settings": [
+      {
+        "key": "language",
+        "title": "Display language",
+        "description": "UI language for the Antigravity Monitor panel and status bar.",
+        "type": "string",
+        "enum": [
+          "auto",
+          "zh",
+          "en"
+        ],
+        "enumLabels": [
+          "Follow Orca",
+          "中文",
+          "English"
+        ],
+        "default": "auto"
+      },
+      {
+        "key": "dataSource",
+        "title": "Default telemetry source",
+        "description": "Which Antigravity conversation databases to scan for token rate and cache metrics.",
+        "type": "string",
+        "enum": [
+          "all",
+          "orca",
+          "desktop",
+          "cli"
+        ],
+        "enumLabels": [
+          "All (Orca + Desktop + CLI)",
+          "Orca only",
+          "Antigravity Desktop only",
+          "Antigravity CLI only"
+        ],
+        "default": "all"
+      },
+      {
+        "key": "statusBarFormat",
+        "title": "Status bar format",
+        "description": "Choose between detailed (quota + tok/s + cache%) or compact (quota + tok/s).",
+        "type": "string",
+        "enum": [
+          "detailed",
+          "compact"
+        ],
+        "enumLabels": [
+          "Detailed (Quota · tok/s · Cache%)",
+          "Compact (Quota · tok/s)"
+        ],
+        "default": "detailed"
+      },
+      {
+        "key": "quotaRefreshSeconds",
+        "title": "Quota refresh interval (seconds)",
+        "description": "How often to poll Antigravity quota via `agy usage --json` (minimum 15s).",
+        "type": "number",
+        "default": 60
+      },
+      {
+        "key": "telemetryRefreshSeconds",
+        "title": "Telemetry scan interval (seconds)",
+        "description": "How often to incrementally scan Antigravity conversation databases (minimum 2s).",
+        "type": "number",
+        "default": 5
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "agent:read"
+    },
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "settings:own"
+    }
+  ]
+}
