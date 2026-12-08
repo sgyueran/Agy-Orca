@@ -38,6 +38,22 @@
       --purple: #7c3aed;
     }
 
+    @media (prefers-color-scheme: light) {
+      html:not(.dark) {
+        --bg: var(--orca-background, #f8fafc);
+        --card: var(--orca-card, #ffffff);
+        --fg: var(--orca-foreground, #0f172a);
+        --muted: var(--orca-muted, #f1f5f9);
+        --muted-fg: var(--orca-muted-foreground, #64748b);
+        --border: var(--orca-border, rgba(15, 23, 42, 0.1));
+        --ok: #16a34a;
+        --warn: #d97706;
+        --danger: #dc2626;
+        --info: #0284c7;
+        --purple: #7c3aed;
+      }
+    }
+
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body {
       background: var(--bg);
@@ -138,6 +154,7 @@
       padding: 3px 7px;
       border-radius: 4px;
       cursor: pointer;
+      white-space: nowrap;
       transition: all 0.12s;
     }
     .seg button.active {
@@ -154,6 +171,7 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
+      gap: 6px;
       margin-bottom: 6px;
     }
     .section-title {
@@ -162,6 +180,7 @@
       text-transform: uppercase;
       letter-spacing: 0.04em;
       color: var(--muted-fg);
+      flex-shrink: 0;
     }
     .badge {
       font-size: 10px;
@@ -171,6 +190,10 @@
       background: var(--muted);
       color: var(--muted-fg);
       border: 1px solid var(--border);
+      max-width: 65%;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
     }
     .badge.ok { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 35%, transparent); }
     .badge.warn { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 35%, transparent); }
@@ -401,6 +424,12 @@
       font-size: 11px;
       margin-bottom: 10px;
     }
+    [hidden] { display: none !important; }
+
+    @media (max-width: 280px) {
+      .kpi-grid { grid-template-columns: 1fr; }
+      .header { flex-wrap: wrap; }
+    }
   </style>
 </head>
 <body>
@@ -415,6 +444,9 @@
 
       const STRINGS = {
         zh: {
+          loading: '正在加载反重力监控...',
+          waitingHost: '正在等待 Orca 宿主连接...',
+          sqliteUnavailable: '当前运行环境不支持 node:sqlite，无法解析 Token 与缓存遥测数据。',
           title: '反重力监控',
           refresh: '刷新',
           quotaTitle: '额度消耗',
@@ -425,6 +457,7 @@
           win5h: '5 小时窗口',
           winWeekly: '周额度',
           resetIn: '后重置',
+          resetting: '即将重置',
           unstarted: '未开始周期',
           speedLabel: 'Token 速率',
           avg: '均值',
@@ -460,6 +493,9 @@
           agoDay: '天前'
         },
         en: {
+          loading: 'Loading Antigravity Monitor...',
+          waitingHost: 'Waiting for Orca frame host...',
+          sqliteUnavailable: 'node:sqlite is unavailable in this runtime; token & cache metrics cannot be parsed.',
           title: 'Antigravity Monitor',
           refresh: 'Refresh',
           quotaTitle: 'Quota Usage',
@@ -469,7 +505,8 @@
           recentTitle: 'Recent Requests',
           win5h: '5-Hour Limit',
           winWeekly: 'Weekly Limit',
-          resetIn: 'reset',
+          resetIn: 'reset in',
+          resetting: 'Resetting',
           unstarted: 'Not started',
           speedLabel: 'Token Speed',
           avg: 'Avg',
@@ -478,7 +515,7 @@
           latest: 'Last',
           cacheLabel: 'Cache Hit Rate',
           cacheRead: 'Hit',
-          freshIn: 'Fresh',
+          freshIn: 'In',
           cacheWarm: 'Cache Warm',
           cacheCold: 'Cold',
           tokensLabel: 'Total Tokens',
@@ -506,10 +543,17 @@
         }
       };
 
+      const RANGE_KEYS = ['5h', 'today', '7d', '30d', 'all'];
+      const SOURCE_KEYS = ['all', 'orca', 'desktop', 'cli'];
+
       let state = null;
       let range = 'today';
       let sourceFilter = 'all';
       let refreshing = false;
+      let shellMounted = false;
+      let lastModelsHtml = '';
+      let lastRecentHtml = '';
+      let tickTimer = null;
 
       function getLang() {
         const pref = state?.settings?.language || 'auto';
@@ -522,12 +566,27 @@
         return (STRINGS[getLang()] || STRINGS.zh)[key] || key;
       }
 
+      function applyTheme(themePayload) {
+        const raw = typeof themePayload === 'string'
+          ? themePayload
+          : (themePayload?.theme || themePayload?.mode || orca?.theme || '');
+        const norm = String(raw).toLowerCase();
+        if (norm === 'light') {
+          document.documentElement.classList.add('light');
+          document.documentElement.classList.remove('dark');
+        } else if (norm === 'dark') {
+          document.documentElement.classList.remove('light');
+          document.documentElement.classList.add('dark');
+        }
+      }
+
       function esc(str) {
         return String(str ?? '')
           .replace(/&/g, '&amp;')
           .replace(/</g, '&lt;')
           .replace(/>/g, '&gt;')
-          .replace(/"/g, '&quot;');
+          .replace(/"/g, '&quot;')
+          .replace(/'/g, '&#39;');
       }
 
       function fmtTokens(n) {
@@ -547,13 +606,12 @@
       function fmtCountdown(resetTimeMs) {
         if (!Number.isFinite(resetTimeMs)) return t('unstarted');
         const diffSec = Math.max(0, Math.floor((resetTimeMs - Date.now()) / 1000));
-        if (diffSec <= 0) return '0m';
+        if (diffSec <= 0) return t('resetting');
         const d = Math.floor(diffSec / 86400);
         const h = Math.floor((diffSec % 86400) / 3600);
         const m = Math.floor((diffSec % 3600) / 60);
-        if (d > 0) return `${d}d ${h}h ${t('resetIn')}`;
-        if (h > 0) return `${h}h ${m}m ${t('resetIn')}`;
-        return `${m}m ${t('resetIn')}`;
+        const dur = d > 0 ? `${d}d ${h}h` : h > 0 ? `${h}h ${m}m` : `${m}m`;
+        return getLang() === 'en' ? `${t('resetIn')} ${dur}` : `${dur} ${t('resetIn')}`;
       }
 
       function fmtRelTime(ts) {
@@ -575,18 +633,196 @@
         return '';
       }
 
+      function mountShell() {
+        if (shellMounted) return;
+        shellMounted = true;
+        appEl.innerHTML = `
+          <div class="header">
+            <div class="title-wrap">
+              <span class="live-dot idle" id="el-dot"></span>
+              <span class="title" id="el-title"></span>
+            </div>
+            <div class="header-actions">
+              <span class="updated-at" id="el-updated">--:--:--</span>
+              <button class="btn" id="btn-refresh" type="button">
+                <span id="btn-refresh-icon">↻</span> <span id="btn-refresh-label"></span>
+              </button>
+            </div>
+          </div>
+
+          <div class="controls">
+            <div class="seg" id="seg-range">
+              ${RANGE_KEYS.map(k => `<button type="button" data-range="${k}"></button>`).join('')}
+            </div>
+            <div class="seg" id="seg-source">
+              ${SOURCE_KEYS.map(k => `<button type="button" data-source="${k}"></button>`).join('')}
+            </div>
+          </div>
+
+          <div class="error-banner" id="el-sqlite-banner" hidden></div>
+
+          <div class="section">
+            <div class="section-head">
+              <span class="section-title" id="el-quota-title"></span>
+              <span class="badge" id="el-quota-age" hidden></span>
+            </div>
+            <div id="el-quota-body"></div>
+          </div>
+
+          <div class="section">
+            <div class="section-head">
+              <span class="section-title" id="el-kpi-title"></span>
+              <span class="badge" id="el-kpi-meta"></span>
+            </div>
+            <div class="kpi-grid" id="el-kpi-body"></div>
+          </div>
+
+          <div class="section" id="sec-ctx" hidden>
+            <div class="section-head">
+              <span class="section-title" id="el-ctx-title"></span>
+              <span class="badge" id="el-ctx-badge"></span>
+            </div>
+            <div id="el-ctx-body"></div>
+          </div>
+
+          <div class="section" id="sec-models" hidden>
+            <div class="section-head">
+              <span class="section-title" id="el-models-title"></span>
+              <span class="badge" id="el-models-count"></span>
+            </div>
+            <div class="card table-wrap" id="el-models-body"></div>
+          </div>
+
+          <div class="section">
+            <div class="section-head">
+              <span class="section-title" id="el-recent-title"></span>
+              <span class="badge" id="el-recent-count">0</span>
+            </div>
+            <div id="el-recent-body"></div>
+          </div>
+        `;
+
+        document.getElementById('btn-refresh')?.addEventListener('click', () => {
+          void manualRefresh();
+        });
+        document.getElementById('seg-range')?.addEventListener('click', e => {
+          const btn = e.target.closest('button[data-range]');
+          if (!btn) return;
+          const next = btn.getAttribute('data-range') || 'today';
+          if (next === range) return;
+          range = next;
+          syncControlButtons();
+          void loadTelemetry();
+        });
+        document.getElementById('seg-source')?.addEventListener('click', e => {
+          const btn = e.target.closest('button[data-source]');
+          if (!btn) return;
+          const next = btn.getAttribute('data-source') || 'all';
+          if (next === sourceFilter) return;
+          sourceFilter = next;
+          syncControlButtons();
+          void loadTelemetry();
+        });
+      }
+
+      function syncControlButtons() {
+        const rangeLabels = {
+          '5h': t('r5h'),
+          today: t('rToday'),
+          '7d': t('r7d'),
+          '30d': t('r30d'),
+          all: t('rAll')
+        };
+        const sourceLabels = {
+          all: t('srcAll'),
+          orca: 'Orca',
+          desktop: 'Desktop',
+          cli: 'CLI'
+        };
+        document.querySelectorAll('#seg-range button').forEach(btn => {
+          const k = btn.getAttribute('data-range');
+          btn.textContent = rangeLabels[k] || k;
+          btn.classList.toggle('active', range === k);
+        });
+        document.querySelectorAll('#seg-source button').forEach(btn => {
+          const k = btn.getAttribute('data-source');
+          btn.textContent = sourceLabels[k] || k;
+          btn.classList.toggle('active', sourceFilter === k);
+        });
+      }
+
+      function tickLiveTimes() {
+        if (!shellMounted || !state) return;
+        document.querySelectorAll('[data-reset-ms]').forEach(el => {
+          const ms = Number(el.getAttribute('data-reset-ms'));
+          el.textContent = fmtCountdown(Number.isFinite(ms) ? ms : null);
+        });
+        document.querySelectorAll('[data-rel-ms]').forEach(el => {
+          const ms = Number(el.getAttribute('data-rel-ms'));
+          const prefix = el.getAttribute('data-rel-prefix') || '';
+          const rel = fmtRelTime(ms);
+          el.textContent = prefix ? `${prefix} · ${rel}` : rel;
+        });
+        const w = state.telemetry?.cacheWarmth;
+        const statusEl = document.getElementById('el-warmth-status');
+        const barEl = document.getElementById('el-warmth-bar');
+        if (w && w.assumedWindowMs && statusEl && barEl) {
+          const remMs = Math.max(0, w.assumedWindowMs - Math.max(0, Date.now() - w.lastRequestAtMs));
+          const pct = Math.max(0, Math.min(100, (remMs / w.assumedWindowMs) * 100));
+          const remMin = Math.floor(remMs / 60000);
+          const remSec = Math.floor((remMs % 60000) / 1000);
+          statusEl.textContent = remMs > 0 ? `${t('cacheWarm')} ${remMin}m ${String(remSec).padStart(2, '0')}s` : t('cacheCold');
+          barEl.style.width = `${pct.toFixed(1)}%`;
+          barEl.className = `bar-fill ${remMs > 0 ? 'info' : ''}`;
+        }
+      }
+
       function render() {
         if (!state) return;
+        mountShell();
+
         const quota = state.quota;
         const tel = state.telemetry;
         const s = tel?.summary || {};
         const dotClass = quota?.tone === 'danger' ? 'danger' : quota?.tone === 'warning' ? 'warn' : quota?.tone === 'success' ? '' : 'idle';
         const updatedTime = state.updatedAtMs ? new Date(state.updatedAtMs).toTimeString().slice(0, 8) : '--:--:--';
 
+        // Header & controls (updated in-place, never destroys buttons)
+        const dotEl = document.getElementById('el-dot');
+        if (dotEl) dotEl.className = `live-dot ${dotClass}`;
+        const titleEl = document.getElementById('el-title');
+        if (titleEl) titleEl.textContent = t('title');
+        const updatedEl = document.getElementById('el-updated');
+        if (updatedEl) updatedEl.textContent = updatedTime;
+        const btnRefresh = document.getElementById('btn-refresh');
+        if (btnRefresh) btnRefresh.disabled = refreshing;
+        const btnIcon = document.getElementById('btn-refresh-icon');
+        if (btnIcon) btnIcon.className = refreshing ? 'spin' : '';
+        const btnLabel = document.getElementById('btn-refresh-label');
+        if (btnLabel) btnLabel.textContent = t('refresh');
+
+        syncControlButtons();
+
+        const sqliteBanner = document.getElementById('el-sqlite-banner');
+        if (sqliteBanner) {
+          sqliteBanner.hidden = Boolean(tel?.sqliteAvailable);
+          sqliteBanner.textContent = t('sqliteUnavailable');
+        }
+
         // 1. Quota section
-        let quotaHtml = '';
+        document.getElementById('el-quota-title').textContent = t('quotaTitle');
+        const quotaAgeEl = document.getElementById('el-quota-age');
+        if (quota?.fetchedAtMs) {
+          quotaAgeEl.hidden = false;
+          quotaAgeEl.setAttribute('data-rel-ms', String(quota.fetchedAtMs));
+          quotaAgeEl.textContent = fmtRelTime(quota.fetchedAtMs);
+        } else {
+          quotaAgeEl.hidden = true;
+        }
+
+        const quotaBody = document.getElementById('el-quota-body');
         if (quota?.groups?.length) {
-          quotaHtml = `<div class="quota-grid">${quota.groups.map(g => `
+          quotaBody.innerHTML = `<div class="quota-grid">${quota.groups.map(g => `
             <div class="card">
               <div class="quota-group-head">
                 <span class="quota-group-name">${esc(g.name)}</span>
@@ -596,23 +832,28 @@
                 const pct = b.remainingPercent;
                 const fillCls = barToneClass(pct);
                 const label = b.window === 'weekly' ? t('winWeekly') : t('win5h');
+                const barWidth = pct != null && pct > 0 ? Math.max(2, Math.min(100, pct)) : 0;
+                const resetAttr = Number.isFinite(b.resetTimeMs) ? ` data-reset-ms="${b.resetTimeMs}"` : '';
                 return `
                   <div class="quota-bucket">
                     <div class="quota-row">
                       <span class="quota-label">${esc(label)}</span>
-                      <span class="quota-val">${pct != null ? pct.toFixed(1) + '%' : '--'}<span class="quota-cd">${esc(fmtCountdown(b.resetTimeMs))}</span></span>
+                      <span class="quota-val">${pct != null ? pct.toFixed(1) + '%' : '--'}<span class="quota-cd"${resetAttr}>${esc(fmtCountdown(b.resetTimeMs))}</span></span>
                     </div>
-                    <div class="bar-track"><div class="bar-fill ${fillCls}" style="width:${pct != null ? Math.max(2, Math.min(100, pct)) : 0}%"></div></div>
+                    <div class="bar-track"><div class="bar-fill ${fillCls}" style="width:${barWidth}%"></div></div>
                   </div>
                 `;
               }).join('')}
             </div>
           `).join('')}</div>`;
         } else {
-          quotaHtml = `<div class="card"><div class="empty">${esc(quota?.error || t('emptyQuota'))}</div></div>`;
+          quotaBody.innerHTML = `<div class="card"><div class="empty">${esc(quota?.error || t('emptyQuota'))}</div></div>`;
         }
 
-        // 2. Cache warmth bar
+        // 2. KPI section & Cache warmth bar
+        document.getElementById('el-kpi-title').textContent = t('kpiTitle');
+        document.getElementById('el-kpi-meta').textContent = `${s.requests || 0} ${t('reqs')} · ${tel?.scannedDbCount || 0} DB`;
+
         let warmthHtml = '';
         const w = tel?.cacheWarmth;
         if (w && w.assumedWindowMs) {
@@ -624,231 +865,174 @@
           warmthHtml = `
             <div class="warmth-row">
               <div class="warmth-head">
-                <span>${esc(statusText)}</span>
-                <span>${t('latest')} ${w.hitPercent}%</span>
+                <span id="el-warmth-status">${esc(statusText)}</span>
+                <span>${esc(t('latest'))} ${esc(w.hitPercent)}%</span>
               </div>
-              <div class="bar-track"><div class="bar-fill ${remMs > 0 ? 'info' : ''}" style="width:${pct.toFixed(1)}%"></div></div>
+              <div class="bar-track"><div id="el-warmth-bar" class="bar-fill ${remMs > 0 ? 'info' : ''}" style="width:${pct.toFixed(1)}%"></div></div>
             </div>
           `;
         }
+
+        const heroTps = s.latestTps ?? s.avgTps;
+        const heroTtft = s.p50TtftMs ?? s.latestTtftMs;
+        document.getElementById('el-kpi-body').innerHTML = `
+          <div class="card">
+            <div class="kpi-label"><span>${esc(t('speedLabel'))}</span></div>
+            <div class="kpi-value">${heroTps != null ? esc(heroTps) : '--'}<span class="kpi-unit">t/s</span></div>
+            <div class="kpi-sub">
+              <span>${esc(t('avg'))} ${s.avgTps != null ? esc(s.avgTps) : '--'}</span>
+              <span>${esc(t('peak'))} ${s.peakTps != null ? esc(s.peakTps) : '--'}</span>
+            </div>
+          </div>
+          <div class="card">
+            <div class="kpi-label"><span>${esc(t('ttftLabel'))}</span></div>
+            <div class="kpi-value">${esc(fmtMs(heroTtft))}</div>
+            <div class="kpi-sub">
+              <span>${esc(t('latest'))} ${esc(fmtMs(s.latestTtftMs))}</span>
+              <span>P90 ${esc(fmtMs(s.p90TtftMs))}</span>
+            </div>
+          </div>
+          <div class="card">
+            <div class="kpi-label"><span>${esc(t('cacheLabel'))}</span></div>
+            <div class="kpi-value">${s.cacheHitPercent != null ? esc(s.cacheHitPercent) + '%' : '--'}</div>
+            <div class="kpi-sub">
+              <span>${esc(t('cacheRead'))} ${esc(fmtTokens(s.cacheReadTokens))}</span>
+              <span>${esc(t('freshIn'))} ${esc(fmtTokens(s.inputTokens))}</span>
+            </div>
+            ${warmthHtml}
+          </div>
+          <div class="card">
+            <div class="kpi-label"><span>${esc(t('tokensLabel'))}</span></div>
+            <div class="kpi-value">${esc(fmtTokens(s.totalTokens))}</div>
+            <div class="kpi-sub">
+              <span>${esc(t('out'))} ${esc(fmtTokens(s.outputTokens))}</span>
+              <span>${esc(t('think'))} ${esc(fmtTokens(s.thinkingTokens))}</span>
+            </div>
+          </div>
+        `;
 
         // 3. Context window
-        let ctxHtml = '';
+        const secCtx = document.getElementById('sec-ctx');
         const ctx = tel?.activeContext;
         if (ctx && ctx.maxTokens > 0) {
-          const ctxCls = ctx.percent >= 85 ? 'danger' : ctx.percent >= 65 ? 'warn' : 'purple';
-          ctxHtml = `
-            <div class="section">
-              <div class="section-head">
-                <span class="section-title">${t('contextTitle')}</span>
-                <span class="badge">${esc(ctx.sourceLabel || '')} · ${esc(ctx.model || '')}</span>
+          secCtx.hidden = false;
+          const ctxPct = Math.max(0, Math.min(100, Number(ctx.percent) || 0));
+          const ctxCls = ctxPct >= 85 ? 'danger' : ctxPct >= 65 ? 'warn' : 'purple';
+          document.getElementById('el-ctx-title').textContent = t('contextTitle');
+          const ctxBadge = document.getElementById('el-ctx-badge');
+          ctxBadge.textContent = `${ctx.sourceLabel || ''} · ${ctx.model || ''}`;
+          ctxBadge.title = ctxBadge.textContent;
+          const convLabel = ctx.projectName || String(ctx.conversationId || '').slice(0, 8) || '--';
+          document.getElementById('el-ctx-body').innerHTML = `
+            <div class="card">
+              <div class="quota-row">
+                <span class="quota-label">${esc(convLabel)}</span>
+                <span class="quota-val">${esc(fmtTokens(ctx.usedTokens))} / ${esc(fmtTokens(ctx.maxTokens))} (${esc(ctx.percent)}%)</span>
               </div>
-              <div class="card">
-                <div class="quota-row">
-                  <span class="quota-label">${esc(ctx.projectName || ctx.conversationId.slice(0, 8))}</span>
-                  <span class="quota-val">${fmtTokens(ctx.usedTokens)} / ${fmtTokens(ctx.maxTokens)} (${ctx.percent}%)</span>
-                </div>
-                <div class="bar-track"><div class="bar-fill ${ctxCls}" style="width:${Math.min(100, ctx.percent)}%"></div></div>
-                ${ctx.categories?.length ? `<div class="ctx-cats">${ctx.categories.filter(c => c.tokens > 0).slice(0, 6).map(c => `<span class="ctx-pill">${esc(c.label)}: ${fmtTokens(c.tokens)}</span>`).join('')}</div>` : ''}
-              </div>
+              <div class="bar-track"><div class="bar-fill ${ctxCls}" style="width:${ctxPct}%"></div></div>
+              ${ctx.categories?.length ? `<div class="ctx-cats">${ctx.categories.filter(c => c.tokens > 0).slice(0, 6).map(c => `<span class="ctx-pill">${esc(c.label)}: ${esc(fmtTokens(c.tokens))}</span>`).join('')}</div>` : ''}
             </div>
           `;
+        } else {
+          secCtx.hidden = true;
         }
 
-        // 4. Model breakdown
-        let modelsHtml = '';
+        // 4. Model breakdown (preserve horizontal scroll & skip unchanged DOM)
+        const secModels = document.getElementById('sec-models');
         if (tel?.models?.length) {
-          modelsHtml = `
-            <div class="section">
-              <div class="section-head">
-                <span class="section-title">${t('modelsTitle')}</span>
-                <span class="badge">${tel.models.length}</span>
-              </div>
-              <div class="card table-wrap">
-                <table>
-                  <thead>
-                    <tr>
-                      <th>${t('colModel')}</th>
-                      <th class="num">${t('colReqs')}</th>
-                      <th class="num">${t('colTokens')}</th>
-                      <th class="num">${t('colCache')}</th>
-                      <th class="num">${t('colTps')}</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    ${tel.models.slice(0, 8).map(m => `
-                      <tr>
-                        <td><div class="model-name" title="${esc(m.model)}">${esc(m.model)}</div></td>
-                        <td class="num">${m.requests}</td>
-                        <td class="num">${fmtTokens(m.tokens)}</td>
-                        <td class="num">${m.cacheHitPercent != null ? m.cacheHitPercent + '%' : '--'}</td>
-                        <td class="num">${m.avgTps != null ? m.avgTps : '--'}</td>
-                      </tr>
-                    `).join('')}
-                  </tbody>
-                </table>
-              </div>
-            </div>
+          secModels.hidden = false;
+          document.getElementById('el-models-title').textContent = t('modelsTitle');
+          document.getElementById('el-models-count').textContent = String(tel.models.length);
+          const nextModelsHtml = `
+            <table>
+              <thead>
+                <tr>
+                  <th>${esc(t('colModel'))}</th>
+                  <th class="num">${esc(t('colReqs'))}</th>
+                  <th class="num">${esc(t('colTokens'))}</th>
+                  <th class="num">${esc(t('colCache'))}</th>
+                  <th class="num">${esc(t('colTps'))}</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${tel.models.slice(0, 8).map(m => `
+                  <tr>
+                    <td><div class="model-name" title="${esc(m.model)}">${esc(m.model)}</div></td>
+                    <td class="num">${esc(m.requests)}</td>
+                    <td class="num">${esc(fmtTokens(m.tokens))}</td>
+                    <td class="num">${m.cacheHitPercent != null ? esc(m.cacheHitPercent) + '%' : '--'}</td>
+                    <td class="num">${m.avgTps != null ? esc(m.avgTps) : '--'}</td>
+                  </tr>
+                `).join('')}
+              </tbody>
+            </table>
           `;
+          if (nextModelsHtml !== lastModelsHtml) {
+            const modelsBody = document.getElementById('el-models-body');
+            const prevScrollLeft = modelsBody.scrollLeft;
+            modelsBody.innerHTML = nextModelsHtml;
+            modelsBody.scrollLeft = prevScrollLeft;
+            lastModelsHtml = nextModelsHtml;
+          }
+        } else {
+          secModels.hidden = true;
+          lastModelsHtml = '';
         }
 
-        // 5. Recent requests
-        let recentHtml = '';
+        // 5. Recent requests (preserve scrollTop & skip unchanged DOM)
+        document.getElementById('el-recent-title').textContent = t('recentTitle');
+        document.getElementById('el-recent-count').textContent = String(tel?.recentRequests?.length || 0);
+        let nextRecentHtml = '';
         if (tel?.recentRequests?.length) {
-          recentHtml = `
+          nextRecentHtml = `
             <div class="req-list">
               ${tel.recentRequests.slice(0, 20).map(r => `
                 <div class="req-item">
                   <div class="req-top">
                     <span class="req-model" title="${esc(r.model)}">${esc(r.model)}</span>
-                    <span class="badge">${esc(r.sourceLabel)} · ${esc(fmtRelTime(r.timestampMs))}</span>
+                    <span class="badge" data-rel-ms="${Number.isFinite(r.timestampMs) ? r.timestampMs : ''}" data-rel-prefix="${esc(r.sourceLabel)}">${esc(r.sourceLabel)} · ${esc(fmtRelTime(r.timestampMs))}</span>
                   </div>
                   <div class="req-meta">
-                    <span>${r.tps != null ? r.tps + ' t/s' : '-- t/s'}</span>
-                    <span>TTFT ${fmtMs(r.ttftMs)}</span>
-                    <span>${t('cacheRead')} ${r.cacheHitPercent != null ? r.cacheHitPercent + '%' : '--'}</span>
-                    <span>In ${fmtTokens(r.inputTokens)} / Hit ${fmtTokens(r.cacheReadTokens)} / Out ${fmtTokens(r.outputTokens)}</span>
+                    <span>${r.tps != null ? esc(r.tps) + ' t/s' : '-- t/s'}</span>
+                    <span>TTFT ${esc(fmtMs(r.ttftMs))}</span>
+                    <span>${esc(t('cacheRead'))} ${r.cacheHitPercent != null ? esc(r.cacheHitPercent) + '%' : '--'}</span>
+                    <span>${esc(t('freshIn'))} ${esc(fmtTokens(r.inputTokens))} / ${esc(t('cacheRead'))} ${esc(fmtTokens(r.cacheReadTokens))} / ${esc(t('out'))} ${esc(fmtTokens(r.outputTokens))}</span>
                   </div>
-                  ${r.error ? `<div class="req-err">${esc(r.error.slice(0, 140))}</div>` : ''}
+                  ${r.error ? `<div class="req-err">${esc(String(r.error).slice(0, 140))}</div>` : ''}
                 </div>
               `).join('')}
             </div>
           `;
         } else {
-          recentHtml = `<div class="card"><div class="empty">${t('emptyReqs')}</div></div>`;
+          nextRecentHtml = `<div class="card"><div class="empty">${esc(t('emptyReqs'))}</div></div>`;
         }
 
-        const ranges = [
-          ['5h', t('r5h')],
-          ['today', t('rToday')],
-          ['7d', t('r7d')],
-          ['30d', t('r30d')],
-          ['all', t('rAll')]
-        ];
-        const sources = [
-          ['all', t('srcAll')],
-          ['orca', 'Orca'],
-          ['desktop', 'Desktop'],
-          ['cli', 'CLI']
-        ];
+        if (nextRecentHtml !== lastRecentHtml) {
+          const recentBody = document.getElementById('el-recent-body');
+          const prevList = recentBody.querySelector('.req-list');
+          const prevScrollTop = prevList ? prevList.scrollTop : 0;
+          recentBody.innerHTML = nextRecentHtml;
+          const nextList = recentBody.querySelector('.req-list');
+          if (nextList && prevScrollTop > 0) nextList.scrollTop = prevScrollTop;
+          lastRecentHtml = nextRecentHtml;
+        }
+      }
 
-        const heroTps = s.latestTps ?? s.avgTps;
-        const heroTtft = s.p50TtftMs ?? s.latestTtftMs;
-
-        appEl.innerHTML = `
-          <div class="header">
-            <div class="title-wrap">
-              <span class="live-dot ${dotClass}"></span>
-              <span class="title">${t('title')}</span>
-            </div>
-            <div class="header-actions">
-              <span class="updated-at">${updatedTime}</span>
-              <button class="btn" id="btn-refresh" ${refreshing ? 'disabled' : ''}>
-                <span class="${refreshing ? 'spin' : ''}">↻</span> ${t('refresh')}
-              </button>
-            </div>
-          </div>
-
-          <div class="controls">
-            <div class="seg" id="seg-range">
-              ${ranges.map(([k, lbl]) => `<button data-range="${k}" class="${range === k ? 'active' : ''}">${lbl}</button>`).join('')}
-            </div>
-            <div class="seg" id="seg-source">
-              ${sources.map(([k, lbl]) => `<button data-source="${k}" class="${sourceFilter === k ? 'active' : ''}">${lbl}</button>`).join('')}
-            </div>
-          </div>
-
-          ${!tel?.sqliteAvailable ? `<div class="error-banner">node:sqlite is unavailable in this runtime; token & cache metrics cannot be parsed.</div>` : ''}
-
-          <div class="section">
-            <div class="section-head">
-              <span class="section-title">${t('quotaTitle')}</span>
-              ${quota?.fetchedAtMs ? `<span class="badge">${fmtRelTime(quota.fetchedAtMs)}</span>` : ''}
-            </div>
-            ${quotaHtml}
-          </div>
-
-          <div class="section">
-            <div class="section-head">
-              <span class="section-title">${t('kpiTitle')}</span>
-              <span class="badge">${s.requests || 0} ${t('reqs')} · ${tel?.scannedDbCount || 0} DB</span>
-            </div>
-            <div class="kpi-grid">
-              <div class="card">
-                <div class="kpi-label"><span>${t('speedLabel')}</span></div>
-                <div class="kpi-value">${heroTps != null ? heroTps : '--'}<span class="kpi-unit">t/s</span></div>
-                <div class="kpi-sub">
-                  <span>${t('avg')} ${s.avgTps != null ? s.avgTps : '--'}</span>
-                  <span>${t('peak')} ${s.peakTps != null ? s.peakTps : '--'}</span>
-                </div>
-              </div>
-              <div class="card">
-                <div class="kpi-label"><span>${t('ttftLabel')}</span></div>
-                <div class="kpi-value">${fmtMs(heroTtft)}</div>
-                <div class="kpi-sub">
-                  <span>${t('latest')} ${fmtMs(s.latestTtftMs)}</span>
-                  <span>P90 ${fmtMs(s.p90TtftMs)}</span>
-                </div>
-              </div>
-              <div class="card">
-                <div class="kpi-label"><span>${t('cacheLabel')}</span></div>
-                <div class="kpi-value">${s.cacheHitPercent != null ? s.cacheHitPercent + '%' : '--'}</div>
-                <div class="kpi-sub">
-                  <span>${t('cacheRead')} ${fmtTokens(s.cacheReadTokens)}</span>
-                  <span>${t('freshIn')} ${fmtTokens(s.inputTokens)}</span>
-                </div>
-                ${warmthHtml}
-              </div>
-              <div class="card">
-                <div class="kpi-label"><span>${t('tokensLabel')}</span></div>
-                <div class="kpi-value">${fmtTokens(s.totalTokens)}</div>
-                <div class="kpi-sub">
-                  <span>${t('out')} ${fmtTokens(s.outputTokens)}</span>
-                  <span>${t('think')} ${fmtTokens(s.thinkingTokens)}</span>
-                </div>
-              </div>
-            </div>
-          </div>
-
-          ${ctxHtml}
-          ${modelsHtml}
-
-          <div class="section">
-            <div class="section-head">
-              <span class="section-title">${t('recentTitle')}</span>
-              <span class="badge">${tel?.recentRequests?.length || 0}</span>
-            </div>
-            ${recentHtml}
-          </div>
-        `;
-
-        document.getElementById('btn-refresh')?.addEventListener('click', () => {
-          void manualRefresh();
-        });
-        document.querySelectorAll('#seg-range button').forEach(btn => {
-          btn.addEventListener('click', () => {
-            range = btn.getAttribute('data-range') || 'today';
-            void loadTelemetry();
-          });
-        });
-        document.querySelectorAll('#seg-source button').forEach(btn => {
-          btn.addEventListener('click', () => {
-            sourceFilter = btn.getAttribute('data-source') || 'all';
-            void loadTelemetry();
-          });
-        });
+      function applySnapshot(res) {
+        if (!res || typeof res !== 'object') return;
+        state = res;
+        if (typeof res.range === 'string') range = res.range;
+        if (typeof res.sourceFilter === 'string') sourceFilter = res.sourceFilter;
+        render();
       }
 
       async function loadState() {
         try {
-          const res = await orca.plugin.request('state.get', { range, sourceFilter });
-          if (res) {
-            state = res;
-            range = res.range || range;
-            sourceFilter = res.sourceFilter || sourceFilter;
-            render();
-          }
+          // Do not pass hardcoded range/sourceFilter so worker settings.dataSource is honored.
+          const res = await orca.plugin.request('state.get', {});
+          applySnapshot(res);
         } catch (err) {
+          shellMounted = false;
           appEl.innerHTML = `<div class="error-banner">${esc(err?.message || String(err))}</div>`;
         }
       }
@@ -856,10 +1040,7 @@
       async function loadTelemetry() {
         try {
           const res = await orca.plugin.request('telemetry.refresh', { range, sourceFilter });
-          if (res) {
-            state = res;
-            render();
-          }
+          applySnapshot(res);
         } catch {}
       }
 
@@ -869,27 +1050,41 @@
         render();
         try {
           const res = await orca.plugin.request('quota.refresh', { range, sourceFilter });
-          if (res) state = res;
+          if (res && typeof res === 'object') {
+            state = res;
+            if (typeof res.range === 'string') range = res.range;
+            if (typeof res.sourceFilter === 'string') sourceFilter = res.sourceFilter;
+          }
         } catch {}
         refreshing = false;
         render();
       }
 
+      applyTheme();
+      const initialEmpty = appEl.querySelector('.empty');
+      if (initialEmpty) initialEmpty.textContent = t('loading');
+
       if (orca?.plugin) {
         orca.plugin.on('state.updated', payload => {
-          if (payload && typeof payload === 'object') {
-            state = payload;
-            render();
+          applySnapshot(payload);
+        });
+        orca.on?.('theme', theme => {
+          applyTheme(theme);
+          render();
+        });
+        void loadState();
+        // Tick countdowns, relative times & cache warmth in-place every 5s without rebuilding DOM
+        tickTimer = setInterval(() => {
+          tickLiveTimes();
+        }, 5000);
+        window.addEventListener('beforeunload', () => {
+          if (tickTimer) {
+            clearInterval(tickTimer);
+            tickTimer = null;
           }
         });
-        orca.on?.('theme', () => render());
-        void loadState();
-        // Tick countdowns & cache warmth every 5s without extra IPC
-        setInterval(() => {
-          if (state && !refreshing) render();
-        }, 5000);
       } else {
-        appEl.innerHTML = '<div class="empty">Waiting for Orca frame host...</div>';
+        appEl.innerHTML = `<div class="empty">${esc(t('waitingHost'))}</div>`;
       }
     })();
   </script>
