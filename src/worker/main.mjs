@@ -1,7 +1,40 @@
 import { fetchQuota } from './quota.mjs';
 import { aggregateTelemetry } from './analytics.mjs';
+import { clearDbCache } from './database.mjs';
+
+const VALID_RANGES = new Set(['5h', 'today', '24h', '7d', '30d', 'all']);
+const VALID_SOURCES = new Set(['all', 'orca', 'desktop', 'cli']);
 
 let cleanupFns = [];
+
+function resolveEffectiveLang(language, locale) {
+  if (language === 'zh' || language === 'en') return language;
+  const loc = String(locale || Intl.DateTimeFormat().resolvedOptions().locale || 'en').toLowerCase();
+  return loc.startsWith('zh') ? 'zh' : 'en';
+}
+
+function telemetryFingerprint(tel) {
+  if (!tel) return '';
+  const s = tel.summary || {};
+  const ctx = tel.activeContext;
+  const topReq = tel.recentRequests?.[0];
+  return [
+    tel.range,
+    tel.sourceFilter,
+    tel.scannedDbCount,
+    s.requests,
+    s.totalTokens,
+    s.outputTokens,
+    s.cacheHitPercent,
+    s.latestTps,
+    s.avgTps,
+    s.latestTtftMs,
+    ctx?.conversationId || '',
+    ctx?.usedTokens || 0,
+    topReq?.id || '',
+    topReq?.timestampMs || 0
+  ].join('|');
+}
 
 function formatCountdownShort(resetTimeMs, now = Date.now()) {
   if (!Number.isFinite(resetTimeMs) || resetTimeMs <= now) return '';
@@ -22,7 +55,7 @@ function formatCompactTokens(n) {
   return String(Math.round(n));
 }
 
-function formatStatusBar(quota, telemetry, settings) {
+export function formatStatusBar(quota, telemetry, settings = {}, locale = '') {
   const parts = [];
   const p5h = quota?.lowest5h != null ? `${Math.round(quota.lowest5h)}%` : null;
   const pWk = quota?.lowestWeekly != null ? `${Math.round(quota.lowestWeekly)}%` : null;
@@ -43,7 +76,8 @@ function formatStatusBar(quota, telemetry, settings) {
   if (settings.statusBarFormat !== 'compact') {
     const cachePct = telemetry?.summary?.latestCacheHitPercent ?? telemetry?.summary?.cacheHitPercent;
     if (cachePct != null) {
-      const label = settings.language === 'en' ? 'cache' : '缓存';
+      const lang = resolveEffectiveLang(settings.language, locale);
+      const label = lang === 'en' ? 'cache' : '缓存';
       parts.push(`${Math.round(cachePct)}% ${label}`);
     }
   }
@@ -86,8 +120,9 @@ function formatStatusBar(quota, telemetry, settings) {
 }
 
 export default async function activate(orca) {
-  cleanupFns = [];
+  deactivate();
 
+  let disposed = false;
   let settings = {
     language: 'auto',
     dataSource: 'all',
@@ -100,23 +135,37 @@ export default async function activate(orca) {
   let currentSource = 'all';
   let quotaState = null;
   let telemetryState = null;
+  let lastTelemetryFp = '';
+  let lastStatusBarKey = '';
   let quotaInFlight = null;
+  let quotaAbortController = null;
   let quotaTimer = null;
   let telemetryTimer = null;
   let agentDebounceTimer = null;
 
-  async function loadSettings() {
+  cleanupFns.push(() => {
+    disposed = true;
+    try { quotaAbortController?.abort(); } catch {}
+    quotaAbortController = null;
+  });
+
+  async function loadSettings({ isInitial = false } = {}) {
     try {
       const raw = await orca.settings.get();
+      if (disposed) return;
       if (raw && typeof raw === 'object') {
+        const prevDataSource = settings.dataSource;
+        const nextDataSource = VALID_SOURCES.has(raw.dataSource) ? raw.dataSource : 'all';
         settings = {
-          language: typeof raw.language === 'string' ? raw.language : 'auto',
-          dataSource: typeof raw.dataSource === 'string' ? raw.dataSource : 'all',
+          language: raw.language === 'zh' || raw.language === 'en' ? raw.language : 'auto',
+          dataSource: nextDataSource,
           statusBarFormat: raw.statusBarFormat === 'compact' ? 'compact' : 'detailed',
           quotaRefreshSeconds: Math.max(15, Number(raw.quotaRefreshSeconds) || 60),
           telemetryRefreshSeconds: Math.max(2, Number(raw.telemetryRefreshSeconds) || 5)
         };
-        currentSource = settings.dataSource;
+        if (isInitial || nextDataSource !== prevDataSource) {
+          currentSource = settings.dataSource;
+        }
       }
     } catch (err) {
       orca.log(`settings.get failed: ${err?.message || err}`);
@@ -134,9 +183,12 @@ export default async function activate(orca) {
     };
   }
 
-  async function pushStatusBar() {
-    if (!orca.host.has('statusBar.update')) return;
-    const bar = formatStatusBar(quotaState, telemetryState, settings);
+  async function pushStatusBar({ force = false } = {}) {
+    if (disposed || !orca.host.has('statusBar.update')) return;
+    const bar = formatStatusBar(quotaState, telemetryState, settings, orca.locale);
+    const key = `${bar.text}\n${bar.tone}\n${bar.tooltip}`;
+    if (!force && key === lastStatusBarKey) return;
+    lastStatusBarKey = key;
     try {
       await orca.host.call('statusBar.update', {
         id: 'quota',
@@ -152,42 +204,54 @@ export default async function activate(orca) {
   }
 
   function broadcastState() {
+    if (disposed) return;
     try {
       orca.panels.post('state.updated', buildSnapshot());
     } catch {}
   }
 
-  function refreshTelemetry({ range, sourceFilter, broadcast = true } = {}) {
-    if (range) currentRange = range;
-    if (sourceFilter) currentSource = sourceFilter;
+  function refreshTelemetry({ range, sourceFilter, broadcast = true, forceBroadcast = false } = {}) {
+    if (disposed) return telemetryState;
+    if (VALID_RANGES.has(range)) currentRange = range;
+    if (VALID_SOURCES.has(sourceFilter)) currentSource = sourceFilter;
     try {
       telemetryState = aggregateTelemetry({
         range: currentRange,
-        sourceFilter: currentSource
+        sourceFilter: currentSource,
+        logger: msg => orca.log(msg)
       });
     } catch (err) {
       orca.log(`telemetry scan failed: ${err?.message || err}`);
     }
+    const nextFp = telemetryFingerprint(telemetryState);
+    const changed = nextFp !== lastTelemetryFp;
+    lastTelemetryFp = nextFp;
     void pushStatusBar();
-    if (broadcast) broadcastState();
+    if (broadcast && (forceBroadcast || changed)) broadcastState();
     return telemetryState;
   }
 
   async function refreshQuota({ broadcast = true } = {}) {
+    if (disposed) return quotaState;
     if (quotaInFlight) return quotaInFlight;
-    quotaInFlight = fetchQuota()
+    const controller = new AbortController();
+    quotaAbortController = controller;
+    quotaInFlight = fetchQuota({ signal: controller.signal })
       .then(async result => {
+        if (disposed || controller.signal.aborted) return quotaState;
         quotaState = result;
         if (result?.groups?.length) {
           try {
             await orca.storage.set('lastQuota', result);
           } catch {}
         }
+        if (disposed) return quotaState;
         await pushStatusBar();
         if (broadcast) broadcastState();
         return result;
       })
       .finally(() => {
+        if (quotaAbortController === controller) quotaAbortController = null;
         quotaInFlight = null;
       });
     return quotaInFlight;
@@ -196,6 +260,9 @@ export default async function activate(orca) {
   function restartTimers() {
     if (quotaTimer) clearInterval(quotaTimer);
     if (telemetryTimer) clearInterval(telemetryTimer);
+    quotaTimer = null;
+    telemetryTimer = null;
+    if (disposed) return;
 
     quotaTimer = setInterval(() => {
       void refreshQuota();
@@ -209,9 +276,11 @@ export default async function activate(orca) {
   }
 
   // Load persisted quota & settings immediately so UI/statusBar have instant data
-  await loadSettings();
+  await loadSettings({ isInitial: true });
+  if (disposed) return;
   try {
     const cached = await orca.storage.get('lastQuota');
+    if (disposed) return;
     if (cached && typeof cached === 'object') {
       quotaState = cached;
     }
@@ -219,8 +288,8 @@ export default async function activate(orca) {
 
   // Register panel RPC handlers
   const d1 = orca.panels.handle('state.get', async input => {
-    const reqRange = typeof input?.range === 'string' ? input.range : currentRange;
-    const reqSource = typeof input?.sourceFilter === 'string' ? input.sourceFilter : currentSource;
+    const reqRange = VALID_RANGES.has(input?.range) ? input.range : currentRange;
+    const reqSource = VALID_SOURCES.has(input?.sourceFilter) ? input.sourceFilter : currentSource;
     refreshTelemetry({ range: reqRange, sourceFilter: reqSource, broadcast: false });
     if (!quotaState || Date.now() - (quotaState.fetchedAtMs || 0) > settings.quotaRefreshSeconds * 1000) {
       void refreshQuota();
@@ -229,8 +298,8 @@ export default async function activate(orca) {
   });
 
   const d2 = orca.panels.handle('quota.refresh', async input => {
-    if (typeof input?.range === 'string') currentRange = input.range;
-    if (typeof input?.sourceFilter === 'string') currentSource = input.sourceFilter;
+    if (VALID_RANGES.has(input?.range)) currentRange = input.range;
+    if (VALID_SOURCES.has(input?.sourceFilter)) currentSource = input.sourceFilter;
     refreshTelemetry({ broadcast: false });
     await refreshQuota({ broadcast: false });
     const snap = buildSnapshot();
@@ -239,8 +308,8 @@ export default async function activate(orca) {
   });
 
   const d3 = orca.panels.handle('telemetry.refresh', async input => {
-    const reqRange = typeof input?.range === 'string' ? input.range : currentRange;
-    const reqSource = typeof input?.sourceFilter === 'string' ? input.sourceFilter : currentSource;
+    const reqRange = VALID_RANGES.has(input?.range) ? input.range : currentRange;
+    const reqSource = VALID_SOURCES.has(input?.sourceFilter) ? input.sourceFilter : currentSource;
     refreshTelemetry({ range: reqRange, sourceFilter: reqSource, broadcast: false });
     return buildSnapshot();
   });
@@ -249,23 +318,27 @@ export default async function activate(orca) {
   const d4 = orca.commands.register('agyMonitor.refresh', async () => {
     refreshTelemetry({ broadcast: false });
     const q = await refreshQuota({ broadcast: true });
-    const bar = formatStatusBar(q, telemetryState, settings);
+    const bar = formatStatusBar(q, telemetryState, settings, orca.locale);
     return `Refreshed: ${bar.text}`;
   });
 
   // React to agent activity for near-instant token/cache updates
   const d5 = orca.events.on('agent.status.changed', () => {
+    if (disposed) return;
     if (agentDebounceTimer) clearTimeout(agentDebounceTimer);
     agentDebounceTimer = setTimeout(() => {
       agentDebounceTimer = null;
       refreshTelemetry();
     }, 800);
+    agentDebounceTimer.unref?.();
   });
 
   const d6 = orca.settings.onDidChange(async () => {
     await loadSettings();
+    if (disposed) return;
     restartTimers();
-    refreshTelemetry();
+    await pushStatusBar({ force: true });
+    refreshTelemetry({ forceBroadcast: true });
   });
 
   cleanupFns.push(
@@ -275,9 +348,9 @@ export default async function activate(orca) {
     () => d4.dispose(),
     () => d5.dispose(),
     () => d6.dispose(),
-    () => { if (quotaTimer) clearInterval(quotaTimer); },
-    () => { if (telemetryTimer) clearInterval(telemetryTimer); },
-    () => { if (agentDebounceTimer) clearTimeout(agentDebounceTimer); }
+    () => { if (quotaTimer) { clearInterval(quotaTimer); quotaTimer = null; } },
+    () => { if (telemetryTimer) { clearInterval(telemetryTimer); telemetryTimer = null; } },
+    () => { if (agentDebounceTimer) { clearTimeout(agentDebounceTimer); agentDebounceTimer = null; } }
   );
 
   // Initial scan + live quota fetch + start polling
@@ -292,4 +365,5 @@ export function deactivate() {
     try { fn(); } catch {}
   }
   cleanupFns = [];
+  clearDbCache();
 }

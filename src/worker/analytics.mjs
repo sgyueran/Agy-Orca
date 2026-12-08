@@ -4,6 +4,7 @@ import { discoverDataSources, listConversationDbFiles } from './sources.mjs';
 const FIVE_HOURS_MS = 5 * 3600_000;
 const DAY_MS = 24 * 3600_000;
 const CACHE_WARM_WINDOW_MS = 5 * 60_000;
+const extractedCache = new WeakMap();
 
 export function isBufferedTailFlush(outputTokens, streamingMs, durationMs) {
   return Boolean(
@@ -41,7 +42,7 @@ export function resolveRequestSpeed({ outputTokens, ttftMs, streamingMs, duratio
 export function robustPeakTps(rows) {
   const valid = [];
   for (const r of rows || []) {
-    if (!r || r.kind === 'checkpoint') continue;
+    if (!r || r.error || r.kind === 'checkpoint') continue;
     if (!(r.outputTokens > 0) || !(r.tps > 0)) continue;
     valid.push(r);
   }
@@ -69,7 +70,7 @@ function summarizeAverageSpeed(rows) {
   const stream = { output: 0, duration: 0 };
   const whole = { output: 0, duration: 0 };
   for (const r of rows || []) {
-    if (!r || r.kind === 'checkpoint' || !(r.outputTokens > 0)) continue;
+    if (!r || r.error || r.kind === 'checkpoint' || !(r.outputTokens > 0)) continue;
     const dur = r.tpsDurationMs > 0 ? r.tpsDurationMs : r.durationMs;
     if (!(dur > 0)) continue;
     const bucket = r.tpsMode === 'stream' ? stream : whole;
@@ -84,7 +85,7 @@ function summarizeTtft(rows) {
   const vals = [];
   let latest = null;
   for (const r of rows || []) {
-    if (!r || r.kind === 'checkpoint') continue;
+    if (!r || r.error || r.kind === 'checkpoint') continue;
     if (Number.isFinite(r.ttftMs) && r.ttftMs > 0) {
       vals.push(r.ttftMs);
       if (!latest || (r.timestampMs || 0) >= (latest.timestampMs || 0)) latest = r;
@@ -118,8 +119,10 @@ export function extractRequestsFromDb(dbData, meta) {
   for (const g of dbData.generations || []) {
     if (!g.modelName && !g.error && !(g.outputTokens > 0) && !(g.inputTokens > 0) && !(g.cacheReadTokens > 0)) continue;
     const times = (g.stepIndices || []).map(idx => dbData.times.get(idx)).filter(Boolean);
-    const created = times.map(t => t.createdMs).filter(Number.isFinite);
-    const timestampMs = created.length ? Math.min(...created) : meta.mtimeMs;
+    const stepTimestamps = times
+      .map(t => (Number.isFinite(t.createdMs) ? t.createdMs : Number.isFinite(t.startedMs) ? t.startedMs : Number.isFinite(t.viewableMs) ? t.viewableMs : Number.isFinite(t.completedMs) ? t.completedMs : t.finishedMs))
+      .filter(Number.isFinite);
+    const timestampMs = stepTimestamps.length ? Math.min(...stepTimestamps) : null;
     const timing = g.stepIndices.length === 1 && (g.ttftMs == null || g.streamingMs == null) ? times[0] : null;
     const posElapsed = (a, b) => Number.isFinite(a) && Number.isFinite(b) && b > a ? b - a : null;
     const start = timing?.createdMs ?? timing?.startedMs;
@@ -193,7 +196,7 @@ export function extractRequestsFromDb(dbData, meta) {
       sourceLabel: meta.sourceLabel,
       projectName,
       projectPath,
-      timestampMs: cp.timestampMs ?? meta.mtimeMs,
+      timestampMs: Number.isFinite(cp.timestampMs) ? cp.timestampMs : null,
       model: cp.modelName || 'Unknown',
       role: 'checkpoint',
       kind: 'checkpoint',
@@ -242,7 +245,7 @@ export function computeCacheWarmth(requests, now = Date.now()) {
   if (!latest) return null;
   const ageMs = Math.max(0, now - latest.timestampMs);
   const totalIn = latest.inputTokens + latest.cacheReadTokens;
-  const windowMs = /gemini|claude/i.test(latest.model || '') ? CACHE_WARM_WINDOW_MS : null;
+  const windowMs = /gemini|claude|orchestrator|neon|argon|hydrogen|carbon/i.test(latest.model || '') ? CACHE_WARM_WINDOW_MS : null;
   return {
     model: latest.model,
     lastRequestAtMs: latest.timestampMs,
@@ -258,7 +261,8 @@ export function aggregateTelemetry({
   range = 'today',
   sourceFilter = 'all',
   now = Date.now(),
-  sources: providedSources
+  sources: providedSources,
+  logger = null
 } = {}) {
   const allSources = providedSources || discoverDataSources();
   const activeSources = sourceFilter === 'all'
@@ -266,18 +270,25 @@ export function aggregateTelemetry({
     : allSources.filter(s => s.kind === sourceFilter);
 
   const start = rangeStartMs(range, now);
-  const maxAgeMs = start > 0 ? Math.max(DAY_MS, now - start + 3600_000) : 30 * DAY_MS;
+  const maxAgeMs = start > 0 ? Math.max(DAY_MS, now - start + 3600_000) : 0;
   const dbFiles = listConversationDbFiles(activeSources, { maxAgeMs, now });
   const seenIds = new Set();
   const allRequests = [];
   let activeContext = null;
+  let scannedDbCount = 0;
 
   for (let i = 0; i < dbFiles.length; i++) {
     const file = dbFiles[i];
-    if (start > 0 && i >= 3 && file.mtimeMs < start) continue;
-    const dbData = readConversationDb(file.dbPath);
+    if (start > 0 && i >= 3 && file.mtimeMs < start) break;
+    const dbData = readConversationDb(file.dbPath, { now, logger });
     if (!dbData) continue;
-    const { requests, latestContext } = extractRequestsFromDb(dbData, file);
+    scannedDbCount += 1;
+    let extracted = extractedCache.get(dbData);
+    if (!extracted) {
+      extracted = extractRequestsFromDb(dbData, file);
+      extractedCache.set(dbData, extracted);
+    }
+    const { requests, latestContext } = extracted;
     for (const r of requests) {
       if (seenIds.has(r.id)) continue;
       seenIds.add(r.id);
@@ -369,7 +380,7 @@ export function aggregateTelemetry({
     range,
     sourceFilter,
     scannedAtMs: now,
-    scannedDbCount: dbFiles.length,
+    scannedDbCount,
     sourceCounts,
     summary: {
       requests: filtered.length,

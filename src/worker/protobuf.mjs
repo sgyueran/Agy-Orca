@@ -16,17 +16,21 @@ export function decodeFields(bytes) {
   };
 
   while (offset < data.length) {
-    const key = Number(readVarint());
-    const fieldNumber = key >>> 3;
-    const wireType = key & 7;
-    if (!fieldNumber) throw new Error('Invalid protobuf field number');
+    const keyBig = readVarint();
+    const wireType = Number(keyBig & 7n);
+    const fieldNumberBig = keyBig >> 3n;
+    if (fieldNumberBig < 1n || fieldNumberBig > 536870911n) {
+      throw new Error('Invalid protobuf field number');
+    }
+    const fieldNumber = Number(fieldNumberBig);
 
     let value;
     if (wireType === 0) {
       value = Number(BigInt.asIntN(64, readVarint()));
     } else if (wireType === 1 || wireType === 2 || wireType === 5) {
-      const length = wireType === 2 ? Number(readVarint()) : wireType === 1 ? 8 : 4;
-      if (length < 0 || offset + length > data.length) {
+      const lengthBig = wireType === 2 ? readVarint() : wireType === 1 ? 8n : 4n;
+      const length = Number(lengthBig);
+      if (!Number.isSafeInteger(length) || length < 0 || offset + length > data.length) {
         throw new Error('Truncated protobuf payload');
       }
       value = data.subarray(offset, offset + length);
@@ -72,6 +76,29 @@ export function fieldTimestampMs(map, fieldNumber) {
   return Number.isFinite(ms) ? ms : null;
 }
 
+export function decodePackedVarints(bytes) {
+  const data = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes || []);
+  const values = [];
+  let offset = 0;
+  while (offset < data.length) {
+    let value = 0n;
+    let done = false;
+    for (let shift = 0n; shift < 70n && offset < data.length; shift += 7n) {
+      const byte = data[offset++];
+      value |= BigInt(byte & 0x7f) << shift;
+      if (!(byte & 0x80)) {
+        done = true;
+        break;
+      }
+    }
+    if (!done) throw new Error('Truncated protobuf packed varint');
+    values.push(Number(BigInt.asIntN(64, value)));
+  }
+  return values;
+}
+
+// Note: proto3 encodes zero-duration as empty bytes, which intentionally returns null here
+// so callers treat unset/zero durations uniformly when computing TTFT/streaming latency.
 export function fieldDurationMs(map, fieldNumber) {
   return fieldTimestampMs(map, fieldNumber);
 }

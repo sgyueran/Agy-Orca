@@ -10,7 +10,6 @@ export function resolveAgyBinary({ platform = process.platform, env = process.en
     const localAppData = env.LOCALAPPDATA || join(home, 'AppData', 'Local');
     candidates.push(join(localAppData, 'agy', 'bin', 'agy.exe'));
     candidates.push('agy.exe');
-    candidates.push('agy');
   } else {
     candidates.push(join(home, '.local', 'bin', 'agy'));
     candidates.push('/usr/local/bin/agy');
@@ -28,19 +27,19 @@ export function resolveAgyBinary({ platform = process.platform, env = process.en
   return platform === 'win32' ? 'agy.exe' : 'agy';
 }
 
-function groupKeyOf(name = '', bucketId = '') {
+export function groupKeyOf(name = '', bucketId = '') {
   const combined = `${name} ${bucketId}`;
   if (/argon/i.test(combined)) return 'argon';
-  if (/claude|gpt|\b3p\b/i.test(combined)) return 'claude';
+  if (/claude|gpt|(?:^|[^a-z0-9])3p(?:$|[^a-z0-9])/i.test(combined)) return 'claude';
   if (/gemini/i.test(combined)) return 'gemini';
   return String(name || bucketId || 'other').toLowerCase().replace(/[^a-z0-9]+/g, '-');
 }
 
-function parseResetTimeMs(isoString, remainingFraction) {
+function parseResetTimeMs(isoString, remainingFraction, now = Date.now()) {
   if (!isoString) return null;
   const ms = Date.parse(isoString);
   if (!Number.isFinite(ms) || ms <= 86400_000) return null; // epoch 0 = unstarted cycle
-  if (remainingFraction >= 1 && ms <= Date.now()) return null;
+  if (remainingFraction >= 1 && ms <= now) return null;
   return ms;
 }
 
@@ -57,7 +56,7 @@ export function parseAgyUsageJson(rawText, now = Date.now()) {
         ? Math.max(0, Math.min(1, b.remaining_fraction))
         : null;
       const windowType = b.window === 'weekly' || /weekly/i.test(b.id || '') ? 'weekly' : '5h';
-      const resetTimeMs = parseResetTimeMs(b.reset_time, frac ?? 1);
+      const resetTimeMs = parseResetTimeMs(b.reset_time, frac ?? 1, now);
       return {
         id: String(b.id || ''),
         name: String(b.name || (windowType === 'weekly' ? 'Weekly Limit' : '5-Hour Limit')),
@@ -88,20 +87,25 @@ export function readPowertoolsQuotaFallback({ home = homedir(), now = Date.now()
     if (!Array.isArray(samples) || !samples.length) return null;
 
     const latestByBucket = new Map();
+    let latestSampleAt = 0;
     for (const s of samples) {
       if (!s || typeof s.id !== 'string' || !s.active) continue;
+      // Skip stale samples whose quota reset cycle has already elapsed.
+      if (Number.isFinite(s.resetTimeMs) && s.resetTimeMs > 86400_000 && s.resetTimeMs <= now) continue;
       const bucketId = s.id.includes('::') ? s.id.slice(s.id.indexOf('::') + 2) : s.id;
       const lastCp = s.pendingCheckpoint || s.checkpoints?.at(-1);
-      if (!lastCp || typeof lastCp.fraction !== 'number') continue;
+      if (!lastCp || typeof lastCp.fraction !== 'number' || !Number.isFinite(lastCp.fraction)) continue;
+      const sampleAt = Number.isFinite(s.lastAt) ? s.lastAt : 0;
       const prev = latestByBucket.get(bucketId);
-      if (!prev || (s.lastAt || 0) > (prev.lastAt || 0)) {
+      if (!prev || sampleAt > prev.lastAt) {
         latestByBucket.set(bucketId, {
           bucketId,
           remainingFraction: Math.max(0, Math.min(1, lastCp.fraction)),
           resetTimeMs: Number.isFinite(s.resetTimeMs) && s.resetTimeMs > now ? s.resetTimeMs : null,
-          lastAt: s.lastAt || now
+          lastAt: sampleAt
         });
       }
+      if (sampleAt > latestSampleAt) latestSampleAt = sampleAt;
     }
 
     if (!latestByBucket.size) return null;
@@ -109,7 +113,13 @@ export function readPowertoolsQuotaFallback({ home = homedir(), now = Date.now()
     for (const item of latestByBucket.values()) {
       const key = groupKeyOf('', item.bucketId);
       if (!grouped.has(key)) {
-        const name = key === 'gemini' ? 'Gemini Models' : key === 'claude' ? 'Claude and GPT models' : key;
+        const name = key === 'gemini'
+          ? 'Gemini Models'
+          : key === 'claude'
+            ? 'Claude and GPT models'
+            : key === 'argon'
+              ? 'Argon Models'
+              : key;
         grouped.set(key, { key, name, description: '', buckets: [] });
       }
       const windowType = /weekly/i.test(item.bucketId) ? 'weekly' : '5h';
@@ -126,7 +136,7 @@ export function readPowertoolsQuotaFallback({ home = homedir(), now = Date.now()
 
     return finalizeQuotaSnapshot({
       groups: [...grouped.values()],
-      fetchedAtMs: now,
+      fetchedAtMs: latestSampleAt > 0 ? latestSampleAt : now,
       source: 'powertools-cache',
       error: null
     });
@@ -171,33 +181,47 @@ export function finalizeQuotaSnapshot({ groups, fetchedAtMs, source, error }) {
 export function fetchQuota(options = {}) {
   const bin = resolveAgyBinary(options);
   const timeoutMs = options.timeoutMs || 12_000;
+  const fallbackOpts = options.home ? { home: options.home } : {};
+
+  if (options.signal?.aborted) {
+    return Promise.resolve(finalizeQuotaSnapshot({ groups: [], fetchedAtMs: Date.now(), source: 'none', error: 'Aborted' }));
+  }
 
   return new Promise(resolve => {
-    execFile(bin, ['usage', '--json'], { timeout: timeoutMs, windowsHide: true, maxBuffer: 2 * 1024 * 1024 }, (err, stdout, stderr) => {
-      const now = Date.now();
-      if (!err && stdout) {
-        try {
-          resolve(parseAgyUsageJson(stdout.trim(), now));
-          return;
-        } catch (parseErr) {
-          const fallback = readPowertoolsQuotaFallback({ now });
-          if (fallback) {
-            resolve(fallback);
-            return;
-          }
-          resolve(finalizeQuotaSnapshot({ groups: [], fetchedAtMs: now, source: 'none', error: parseErr.message }));
+    execFile(
+      bin,
+      ['usage', '--json'],
+      { timeout: timeoutMs, signal: options.signal, windowsHide: true, maxBuffer: 2 * 1024 * 1024 },
+      (err, stdout, stderr) => {
+        const now = Date.now();
+        if (options.signal?.aborted || err?.name === 'AbortError' || err?.code === 'ABORT_ERR') {
+          resolve(finalizeQuotaSnapshot({ groups: [], fetchedAtMs: now, source: 'none', error: 'Aborted' }));
           return;
         }
-      }
+        if (!err && stdout) {
+          try {
+            resolve(parseAgyUsageJson(stdout.trim(), now));
+            return;
+          } catch (parseErr) {
+            const fallback = readPowertoolsQuotaFallback({ ...fallbackOpts, now });
+            if (fallback) {
+              resolve(fallback);
+              return;
+            }
+            resolve(finalizeQuotaSnapshot({ groups: [], fetchedAtMs: now, source: 'none', error: parseErr.message }));
+            return;
+          }
+        }
 
-      const fallback = readPowertoolsQuotaFallback({ now });
-      if (fallback) {
-        resolve(fallback);
-        return;
-      }
+        const fallback = readPowertoolsQuotaFallback({ ...fallbackOpts, now });
+        if (fallback) {
+          resolve(fallback);
+          return;
+        }
 
-      const msg = (stderr || err?.message || 'Failed to run `agy usage --json`').trim();
-      resolve(finalizeQuotaSnapshot({ groups: [], fetchedAtMs: now, source: 'none', error: msg }));
-    });
+        const msg = (stderr || err?.message || 'Failed to run `agy usage --json`').trim();
+        resolve(finalizeQuotaSnapshot({ groups: [], fetchedAtMs: now, source: 'none', error: msg }));
+      }
+    );
   });
 }

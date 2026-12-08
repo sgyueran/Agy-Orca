@@ -1,6 +1,6 @@
 import { createRequire } from 'node:module';
 import { existsSync, statSync } from 'node:fs';
-import { decodeFields, firstField, nestedFields, fieldString, fieldTimestampMs, fieldDurationMs } from './protobuf.mjs';
+import { decodeFields, decodePackedVarints, firstField, nestedFields, fieldString, fieldTimestampMs, fieldDurationMs } from './protobuf.mjs';
 
 let DatabaseSync = null;
 try {
@@ -46,6 +46,12 @@ export const KNOWN_MODEL_ENUMS = new Map([
 
 const dbCache = new Map();
 const MAX_DB_CACHE = 2048;
+const ACTIVE_DB_WINDOW_MS = 5 * 60_000;
+const ACTIVE_DB_CACHE_TTL_MS = 4_000;
+
+export function clearDbCache() {
+  dbCache.clear();
+}
 
 export function decodeGeneration(bytes) {
   const gen = decodeFields(bytes);
@@ -62,20 +68,12 @@ export function decodeGeneration(bytes) {
 
   const stepIndices = (gen.get(2) || []).flatMap(val => {
     if (typeof val === 'number') return [val];
-    const indices = [];
-    let index = 0;
-    let shift = 0;
-    for (const byte of val) {
-      index |= (byte & 0x7f) << shift;
-      if (byte & 0x80) {
-        shift += 7;
-      } else {
-        indices.push(index);
-        index = 0;
-        shift = 0;
-      }
+    if (!val || typeof val !== 'object' || !val.length) return [];
+    try {
+      return decodePackedVarints(val);
+    } catch {
+      return [];
     }
-    return indices;
   });
 
   let requestId = '';
@@ -91,18 +89,26 @@ export function decodeGeneration(bytes) {
   }
 
   const maxTokens = firstField(context, 4, 0);
+  const categories = [];
+  if (maxTokens > 0) {
+    let idx = 0;
+    for (const buf of breakdown.get(1) || []) {
+      if (!buf || typeof buf === 'number' || !(Buffer.isBuffer(buf) || buf instanceof Uint8Array)) continue;
+      try {
+        const group = decodeFields(buf);
+        categories.push({
+          key: `group-${idx++}`,
+          label: fieldString(group, 1),
+          tokens: Math.max(0, firstField(group, 4, 0))
+        });
+      } catch {}
+    }
+  }
   const contextInfo = maxTokens > 0
     ? {
-        usedTokens: firstField(context, 1, 0),
+        usedTokens: Math.max(0, firstField(context, 1, 0)),
         maxTokens,
-        categories: (breakdown.get(1) || []).map((buf, idx) => {
-          const group = decodeFields(buf);
-          return {
-            key: `group-${idx}`,
-            label: fieldString(group, 1),
-            tokens: firstField(group, 4, 0)
-          };
-        })
+        categories
       }
     : null;
 
@@ -164,33 +170,46 @@ function decodeWorkspaceMetadata(bytes) {
   return null;
 }
 
-function statStamp(filePath) {
+function statInfo(filePath) {
   try {
     const st = statSync(filePath);
-    return `${st.mtimeMs}:${st.size}`;
+    return { stamp: `${st.mtimeMs}:${st.size}`, mtimeMs: st.mtimeMs };
   } catch {
-    return '';
+    return null;
   }
 }
 
 export function dbFileStamp(dbPath) {
-  const base = statStamp(dbPath);
+  const base = statInfo(dbPath);
   if (!base) return '';
-  const wal = statStamp(`${dbPath}-wal`);
-  return `${base}|${wal}`;
+  const wal = statInfo(`${dbPath}-wal`);
+  return `${base.stamp}|${wal ? wal.stamp : ''}`;
+}
+
+function dbFileStampWithMtime(dbPath) {
+  const base = statInfo(dbPath);
+  if (!base) return null;
+  const wal = statInfo(`${dbPath}-wal`);
+  return {
+    stamp: `${base.stamp}|${wal ? wal.stamp : ''}`,
+    mtimeMs: wal && wal.mtimeMs > base.mtimeMs ? wal.mtimeMs : base.mtimeMs
+  };
 }
 
 export function isSqliteAvailable() {
   return Boolean(DatabaseSync);
 }
 
-export function readConversationDb(dbPath, { force = false } = {}) {
+export function readConversationDb(dbPath, { force = false, now = Date.now(), logger = null } = {}) {
   if (!DatabaseSync || !existsSync(dbPath)) return null;
-  const stamp = dbFileStamp(dbPath);
-  if (!stamp) return null;
+  const fileInfo = dbFileStampWithMtime(dbPath);
+  if (!fileInfo) return null;
+  const { stamp, mtimeMs } = fileInfo;
 
   const cached = dbCache.get(dbPath);
-  if (!force && cached && cached.stamp === stamp) {
+  const isActiveDb = Number.isFinite(mtimeMs) && (now - mtimeMs) <= ACTIVE_DB_WINDOW_MS;
+  const activeCacheFresh = !isActiveDb || (now - (cached?.cachedAtMs || 0)) < ACTIVE_DB_CACHE_TTL_MS;
+  if (!force && cached && cached.stamp === stamp && activeCacheFresh) {
     dbCache.delete(dbPath);
     dbCache.set(dbPath, cached);
     return cached.value;
@@ -199,7 +218,7 @@ export function readConversationDb(dbPath, { force = false } = {}) {
   let db;
   try {
     db = new DatabaseSync(dbPath, { readOnly: true });
-    db.exec('PRAGMA query_only=ON; PRAGMA busy_timeout=500;');
+    db.exec('PRAGMA query_only=ON; PRAGMA busy_timeout=1500;');
 
     const generations = [];
     const coveredSteps = new Set();
@@ -282,9 +301,15 @@ export function readConversationDb(dbPath, { force = false } = {}) {
     if (dbCache.size >= MAX_DB_CACHE) {
       dbCache.delete(dbCache.keys().next().value);
     }
-    dbCache.set(dbPath, { stamp, value });
+    dbCache.set(dbPath, { stamp, mtimeMs, cachedAtMs: now, value });
     return value;
-  } catch {
+  } catch (err) {
+    if (typeof logger === 'function') {
+      logger(`readConversationDb failed (${dbPath}): ${err?.message || err}`);
+    }
+    if (cached?.value) {
+      return cached.value;
+    }
     return null;
   } finally {
     try { db?.close(); } catch {}

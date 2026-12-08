@@ -91,14 +91,13 @@ export function listConversationDbFiles(sources, { maxAgeMs = 30 * 86400_000, no
       let mtimeMs = 0;
       try {
         mtimeMs = statSync(dbPath).mtimeMs;
-        const walPath = `${dbPath}-wal`;
-        if (existsSync(walPath)) {
-          const walMtime = statSync(walPath).mtimeMs;
-          if (walMtime > mtimeMs) mtimeMs = walMtime;
-        }
       } catch {
         continue;
       }
+      try {
+        const walMtime = statSync(`${dbPath}-wal`).mtimeMs;
+        if (walMtime > mtimeMs) mtimeMs = walMtime;
+      } catch {}
       if (cutoff > 0 && mtimeMs < cutoff) continue;
       files.push({
         conversationId: match[1],

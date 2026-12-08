@@ -42,9 +42,6 @@
     "events": [
       {
         "on": "agent.status.changed"
-      },
-      {
-        "on": "workspace.changed"
       }
     ],
     "settings": [
@@ -116,9 +113,6 @@
     ]
   },
   "capabilities": [
-    {
-      "kind": "workspace:read"
-    },
     {
       "kind": "agent:read"
     },
